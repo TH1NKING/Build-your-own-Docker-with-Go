@@ -9,7 +9,6 @@ import (
 	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/agentrun"
 	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/executionqueue"
 	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/model"
-	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/sandboxsupervisor"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -55,25 +54,16 @@ func dispatch(ctx context.Context, tx pgx.Tx, r Run, reply model.Message) error 
 	return r.Emit(ctx, tx, agentrun.Event{Type: "waiting", ExecutionID: e.ExecutionID})
 }
 
-// Observe the durable queue. No Worker can claim a second copy of this step,
-// even if the Control Plane restarts while the Run is waiting.
+// Only the report transaction records a result and advances the Run.
+// Upgrades drain active Runs, so the observer never needs to backfill it.
 func observe(ctx context.Context, tx pgx.Tx, r Run) error {
 	var state string
-	var raw []byte
-	err := tx.QueryRow(ctx, `SELECT progress,result FROM control_plane.run_executions WHERE id=$1`, r.ExecutionID).Scan(&state, &raw)
+	err := tx.QueryRow(ctx, `SELECT progress FROM control_plane.run_executions WHERE id=$1`, r.ExecutionID).Scan(&state)
 	if err != nil {
 		return err
 	}
 	if state == "worker_lost" {
 		return r.Finish(ctx, tx, "failed", "worker_lost")
-	}
-	// Finish a result accepted by an older Control Plane before the upgrade.
-	if state == "completed" {
-		var outcome sandboxsupervisor.ExecutePythonResult
-		if err := json.Unmarshal(raw, &outcome); err != nil {
-			return err
-		}
-		return r.RecordResult(ctx, tx, outcome)
 	}
 	if state == r.State {
 		return nil
