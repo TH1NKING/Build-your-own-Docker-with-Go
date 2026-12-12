@@ -150,9 +150,9 @@ async function refresh() {
     const selected = list.find(c => c.id === location.hash.slice(1)) || list[0];
     const id = selected?.id || "";
     const path = "/conversations/" + id;
-    // Each user Message commits with its Run. A second tab can submit
-    // between the reads, so retry the pair once before rendering.
-    let runs = [], messages = [], byInput;
+    // A second tab can submit between reads. Only a new trailing input
+    // needs a recheck. Older installations also have Messages predating Runs.
+    let runs = [], messages = [], byInput, unmatched;
     if (id) {
       for (let attempt = 0; attempt < 2; attempt++) {
         runs = await api(path + "/runs");
@@ -160,8 +160,10 @@ async function refresh() {
         messages = await api(path + "/messages");
         if (token !== revision) return;
         byInput = new Map(runs.map(r => [r.input_id, r]));
-        if (messages.every(m => m.role !== "user" || byInput.has(m.id))) break;
+        const last = messages.findLast(m => m.role === "user");
+        if (!last || byInput.has(last.id) || last.id === unmatched) break;
         if (attempt === 1) throw Error("会话已更新，正在重新加载。");
+        unmatched = last.id;
       }
     }
     if (id !== current) input.value = "";

@@ -44,6 +44,7 @@ func unprivilegedWorkerFixture(t *testing.T, args ...string) (sandboxSupervisorF
 }
 
 type agentLab struct {
+	db           string
 	socket       string
 	workerArgs   []string
 	identity     string
@@ -101,7 +102,7 @@ func agentWithSupervisor(t *testing.T, choose func(modelsim.Request) modelsim.Re
 	if err := os.WriteFile(ca, pem, 0644); err != nil {
 		t.Fatal(err)
 	}
-	lab := &agentLab{api: api, worker: client, stopPlane: stop, identity: identity, socket: fixture.socketPath}
+	lab := &agentLab{db: db, api: api, worker: client, stopPlane: stop, identity: identity, socket: fixture.socketPath}
 	lab.local = sandboxsupervisor.NewClient(fixture.socketPath)
 	lab.restartPlane = func() {
 		_, _, lab.stopPlane = start(strings.TrimPrefix(origin, "https://"), strings.TrimSuffix(strings.TrimPrefix(api, "http://"), "/operator/v1"))

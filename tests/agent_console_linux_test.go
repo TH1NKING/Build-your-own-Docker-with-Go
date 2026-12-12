@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/TH1NKING/Build-your-own-Docker-with-Go/tests/modelsim"
+	"github.com/jackc/pgx/v5"
 )
 
 // Manual and browser acceptance share the same Linux process fixture.
@@ -44,7 +45,7 @@ func TestAgentConsoleDemo(t *testing.T) {
 	origin := strings.TrimSuffix(lab.api, "/operator/v1")
 	fmt.Printf("AGENT_CONSOLE_URL=%s/\n", origin)
 	if port != "" {
-		browserAcceptance(t, origin, port, lab.startWorker)
+		browserAcceptance(t, origin, port, lab)
 		lab.cleaned(t)
 		fmt.Println("AGENT_BROWSER_PASS")
 		return
@@ -71,7 +72,7 @@ func TestAgentConsoleDemo(t *testing.T) {
 
 // ChromeDriver runs as the invoking operator, outside the privileged fixture.
 // Use the browser's element and navigation commands for all operator actions.
-func browserAcceptance(t *testing.T, origin, port string, startWorker func()) {
+func browserAcceptance(t *testing.T, origin, port string, lab *agentLab) {
 	t.Helper()
 	beforeMessages := make(chan func(), 1)
 	origin, resumed := disconnectWaiting(t, origin, beforeMessages)
@@ -165,7 +166,7 @@ func browserAcceptance(t *testing.T, origin, port string, startWorker func()) {
 				t.Fatal("EventSource did not reconnect at the last waiting event")
 			}
 			wait("document.querySelector('#status').innerText === '等待 Worker'")
-			startWorker()
+			lab.startWorker()
 		}
 		wait("document.querySelector('details:last-of-type ol')?.innerText.includes('收到执行结果') === true")
 		command("POST", "/refresh", struct{}{})
@@ -228,4 +229,19 @@ func browserAcceptance(t *testing.T, origin, port string, startWorker func()) {
 	if storedPreview != "false" || inspect("document.body.innerText.includes('preview')") != "false" {
 		t.Fatal("replayed a discarded preview after cancellation")
 	}
+
+	// Existing T18 installations can have user Messages that predate Runs.
+	c := createConversation(t, lab.api)
+	id := strings.TrimPrefix(c, lab.api+"/conversations/")
+	db, err := pgx.Connect(t.Context(), lab.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close(context.Background())
+	if _, err := db.Exec(t.Context(), `INSERT INTO control_plane.messages(conversation_id,role,content) VALUES ($1,'user','before Runs')`, id); err != nil {
+		t.Fatal(err)
+	}
+	command("POST", "/url", map[string]string{"url": origin + "/#" + id})
+	wait("document.querySelector('.user .content')?.textContent === 'before Runs' && document.querySelector('#status').innerText === '就绪'")
+	t.Log("Chrome: restored a pre-Run Message without inventing a Run")
 }

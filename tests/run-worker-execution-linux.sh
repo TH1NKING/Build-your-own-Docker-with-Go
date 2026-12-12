@@ -125,6 +125,7 @@ if [[ "$suite" == acceptance ]]; then
 elif [[ "$suite" == agent-browser ]]; then
   grep -Eq 'Chrome reconnected at Last-Event-ID [1-9][0-9]*$' "$log_dir/execution.log"
   grep -Fq 'Chrome: restored the active Run submitted between the two history reads' "$log_dir/execution.log"
+  grep -Fq 'Chrome: restored a pre-Run Message without inventing a Run' "$log_dir/execution.log"
   grep -q '^AGENT_BROWSER_PASS$' "$log_dir/execution.log"
   printf '%s\n' 'AGENT_CONSOLE_BROWSER_VERIFIED' | tee "$log_dir/result.log"
 else
