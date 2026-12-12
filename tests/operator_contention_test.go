@@ -150,6 +150,68 @@ func TestOperatorRevocationWhileReportWaits(t *testing.T) {
 	}
 }
 
+func TestOperatorReportCannotOutliveReservation(t *testing.T) {
+	p := reviewServer(t, modelsim.Handler(func(modelsim.Request) modelsim.Reply { return reviewCall() }))
+	_, l := p.claim(t)
+	waitForState(t, p.api, l.AgentRunID, "executing")
+	p.stopLoop()
+	// A budget-exhausting result closes the reservation in the same transaction.
+	// An event INSERT may still be waiting after the result UPDATE.
+	tx := p.block(t, "LOCK TABLE control_plane.agent_run_events IN SHARE MODE")
+	res := reviewResult(l)
+	res.ResourceUsage.WallNS = l.RemainingNS
+	res.TerminalReason, res.ExitCode = "timed_out", -1
+	report := make(chan error, 1)
+	go func() { report <- p.worker.Complete(t.Context(), l, res) }()
+	waitForLock(t, tx)
+	p.waitReservation(t, "worker_lost")
+	unblock(t, tx)
+	requireWorkerStatus(t, <-report, http.StatusConflict)
+	p.startLoop()
+	end := waitForState(t, p.api, l.AgentRunID, "failed")
+	if end.ExecutionNS != 0 || end.Reason != "worker_lost" {
+		t.Fatalf("stale result escaped rollback: %+v", end)
+	}
+	for _, e := range readEvents(t, p.api, l.AgentRunID, 0, "") {
+		if e.Type == "result" {
+			t.Fatal("stale result event")
+		}
+	}
+}
+
+func TestOperatorIndependentHeartbeatDuringStepUpdate(t *testing.T) {
+	ctx := t.Context()
+	p := reviewServer(t, modelsim.Handler(func(modelsim.Request) modelsim.Reply { return reviewCall() }))
+	if err := p.worker.ConfigureCapacity(ctx, 2); err != nil {
+		t.Fatal(err)
+	}
+	_, a := p.claimSandbox(t, "one")
+	_, b := p.claimSandbox(t, "two")
+	p.stopLoop()
+	tx := p.block(t, "SELECT execution_id FROM control_plane.agent_steps WHERE execution_id=$1 FOR UPDATE", a.ExecutionID)
+	if _, err := p.worker.Heartbeat(ctx, a, "one"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- p.worker.Complete(ctx, a, reviewResult(a)) }()
+	waitForLock(t, tx)
+	beat, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+	defer cancel()
+	if _, err := p.worker.Heartbeat(beat, b, "two"); err != nil {
+		t.Fatalf("slot B during A's update: %v", err)
+	}
+	unblock(t, tx)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	p.report(t, a)
+	var r observedRun
+	operatorRequest(t, "GET", p.api+"/runs/"+a.AgentRunID, "", 200, &r)
+	if r.ExecutionNS != 37000000 {
+		t.Fatalf("duplicate charge: %+v", r)
+	}
+}
+
 func TestOperatorRenewAfterLockWait(t *testing.T) {
 	for _, mode := range []string{"heartbeat", "recover", "heartbeat-in-window"} {
 		t.Run(mode, func(t *testing.T) {

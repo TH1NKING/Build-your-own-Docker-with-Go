@@ -131,12 +131,10 @@ func (s *Store) transition(ctx context.Context, token, id string, generation int
 		return ErrLease
 	}
 	// A Run-scoped lease keeps the Sandbox alive while the model decides.
-	tag, err := tx.Exec(ctx, `UPDATE control_plane.executions SET state=CASE WHEN $6 THEN 'leased' ELSE 'completed' END,result=$4 WHERE id=$1 AND worker_id=$2 AND generation=$3 AND state='leased' AND NOT capacity_released AND lease_expires_at>clock_timestamp() AND $5::timestamptz>clock_timestamp()`, id, worker.ID, generation, raw, worker.ExpiresAt, e.RunScoped)
+	_, err = tx.Exec(ctx, `UPDATE control_plane.executions
+        SET state=CASE WHEN $3 THEN 'leased' ELSE 'completed' END,result=$2 WHERE id=$1`, id, raw, e.RunScoped)
 	if err != nil {
 		return databaseError(ctx)
-	}
-	if tag.RowsAffected() != 1 {
-		return ErrLease
 	}
 	if run.ID != "" {
 		if run.ExecutionID != id || run.FinishedAt != nil {
@@ -145,6 +143,18 @@ func (s *Store) transition(ctx context.Context, token, id string, generation int
 		if err := run.RecordResult(ctx, tx, *result); err != nil {
 			return databaseError(ctx)
 		}
+	}
+	// An event or Step write can block even after the Execution was updated.
+	// Both rows are still locked. Check the original deadlines before making
+	// the result and its charge visible, including a budget-ending result.
+	if tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&now) != nil {
+		return databaseError(ctx)
+	}
+	if !worker.ExpiresAt.After(now) {
+		return workercredential.ErrUnauthenticated
+	}
+	if !expires.After(now) {
+		return ErrLease
 	}
 	if tx.Commit(ctx) != nil {
 		return databaseError(ctx)
