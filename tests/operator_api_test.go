@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"github.com/TH1NKING/Build-your-own-Docker-with-Go/tests/modelsim"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/TH1NKING/Build-your-own-Docker-with-Go/tests/modelsim"
 )
 
 func startOperator(t *testing.T, binary, database, provider string) (string, func()) {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -42,6 +43,39 @@ with open("numbers.json") as f:
 	default:
 		return modelsim.Reply{Status: 400}
 	}
+}
+
+func TestWorkerExecutionAgentModelAttemptCeiling(t *testing.T) {
+	var requests atomic.Int32
+	lab := newAgentLab(t, func(r modelsim.Request) modelsim.Reply {
+		n := requests.Add(1)
+		reply := pythonReply(fmt.Sprintf("request_%d", n),
+			"import os\nprint(len(os.listdir('.')))\nopen('step-'+input(),'x').close()", strconv.Itoa(int(n)))
+		// Two complete-looking but unterminated tool streams per decision.
+		reply.Truncate = n%3 != 0
+		return reply
+	})
+	lab.startWorker()
+	run := submitMessage(t, createConversation(t, lab.api), "retry interrupted decisions")
+	end := waitForState(t, lab.api, run.ID, "failed")
+	if end.Reason != "model_attempt_limit" || requests.Load() != 12 || end.Attempts != 12 || end.ToolCalls != 4 {
+		t.Fatalf("attempt ceiling: %+v, requests=%d", end, requests.Load())
+	}
+	results := 0
+	for _, e := range readEvents(t, lab.api, run.ID, 0, "") {
+		if e.Type != "result" {
+			continue
+		}
+		var result struct{ Stdout string }
+		if err := json.Unmarshal([]byte(e.Text), &result); err != nil || strings.TrimSpace(result.Stdout) != strconv.Itoa(results) {
+			t.Fatalf("a partial decision changed the Workspace: %s", e.Text)
+		}
+		results++
+	}
+	if results != 4 {
+		t.Fatalf("accepted %d complete decisions, want 4", results)
+	}
+	lab.cleaned(t)
 }
 
 func TestWorkerExecutionAgentBudget(t *testing.T) {
