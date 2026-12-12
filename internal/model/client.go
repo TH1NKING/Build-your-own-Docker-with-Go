@@ -15,7 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
+
+	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/jsonobject"
 )
 
 type Message struct {
@@ -133,11 +134,18 @@ func (c *Client) Complete(ctx context.Context, messages []Message, tools []Tool,
 			Finish  string  `json:"finish_reason"`
 		} `json:"choices"`
 	}
-	if body.N == 0 || !utf8.Valid(data) || json.Unmarshal(data, &reply) != nil || len(reply.Choices) != 1 {
+	if body.N == 0 || decodeResponse(data, &reply) != nil || len(reply.Choices) != 1 {
 		return Message{}, ErrProtocol
 	}
 	choice := reply.Choices[0]
 	return validate(choice.Message, choice.Finish)
+}
+
+func decodeResponse(data []byte, v any) error {
+	if err := jsonobject.Validate(data); err != nil {
+		return err
+	}
+	return json.Unmarshal(data, v)
 }
 
 func retryAfter(s string) (time.Duration, bool) {

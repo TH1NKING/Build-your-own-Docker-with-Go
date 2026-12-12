@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"io"
 	"strings"
-	"unicode/utf8"
 )
 
 type chunk struct {
@@ -54,7 +53,7 @@ func stream(body *io.LimitedReader, delta func(string)) (Message, error) {
 			return validate(m, finish)
 		}
 		var part chunk
-		if !utf8.ValidString(data) || json.Unmarshal([]byte(data), &part) != nil {
+		if decodeResponse([]byte(data), &part) != nil {
 			return Message{}, ErrProtocol
 		}
 		if len(part.Choices) == 0 && len(part.Usage) > 0 && finish != "" {
