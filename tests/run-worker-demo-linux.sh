@@ -38,6 +38,7 @@ worker_demo_required_tests() {
       # Preserve the full Linux acceptance inventory independently of the
       # focused demo cases. The runner also retains its broad test selector.
       printf '%s\n' TestWorkerExecutionAgentRun TestWorkerExecutionAgentLoop TestWorkerExecutionAgentCorrectsFailureAndStopsAtLimit TestWorkerExecutionAgentBudget
+      printf '%s\n' TestWorkerExecutionAgentWaitSurvivesRestart TestWorkerExecutionAgentCapacity TestWorkerExecutionAgentColdSandbox
       printf '%s\n' \
         TestWorkerExecutionRunsPythonAndReportsItsBoundedResult \
         TestWorkerExecutionRetriesLostAcknowledgementWithoutRunningPythonAgain \
