@@ -121,8 +121,12 @@ func (s *Server) events(w http.ResponseWriter, req *http.Request) {
 	// Check terminal state before scanning. Once terminal, all events are
 	// visible to the following query in commit order, including the last one.
 	var terminal bool
+	var attempt int
+	var answer string
 	check := func() error {
-		return s.db.QueryRow(ctx, `SELECT finished_at IS NOT NULL FROM control_plane.agent_runs WHERE id=$1`, id).Scan(&terminal)
+		return s.db.QueryRow(ctx, `SELECT r.finished_at IS NOT NULL,r.attempts,COALESCE(m.content,'')
+            FROM control_plane.agent_runs r LEFT JOIN control_plane.messages m ON m.id=r.answer_id
+            WHERE r.id=$1`, id).Scan(&terminal, &attempt, &answer)
 	}
 	if err := check(); err != nil {
 		result(w, 200, nil, err)
@@ -149,7 +153,7 @@ func (s *Server) events(w http.ResponseWriter, req *http.Request) {
 		}
 		_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
 		for _, e := range records {
-			payload, err := s.eventData(id, e.ID, e.Payload)
+			payload, err := s.eventData(id, e.Payload, attempt, answer)
 			if err != nil {
 				return
 			}
@@ -178,7 +182,7 @@ func (s *Server) events(w http.ResponseWriter, req *http.Request) {
 	}
 }
 
-func (s *Server) eventData(run string, id int64, data []byte) ([]byte, error) {
+func (s *Server) eventData(run string, data []byte, attempt int, answer string) ([]byte, error) {
 	var e agentrun.Event
 	if err := json.Unmarshal(data, &e); err != nil {
 		return nil, err
@@ -189,11 +193,21 @@ func (s *Server) eventData(run string, id int64, data []byte) ([]byte, error) {
 		// cursor without replaying abandoned provider output.
 		e.Type, e.Text = "model_progress", ""
 	case "model_progress":
+		// The durable cursor records a byte range only. Its source can be
+		// the active attempt or its committed answer, never another attempt.
+		var text string
+		if e.Attempt == attempt {
+			text = answer
+		}
 		if request, ok := s.requests.Load(run); ok {
-			if text, ok := request.(*modelRequest).deltas.Load(id); ok {
-				e.Type, e.Text = "delta", text.(string)
+			if live := request.(*modelRequest); live.attempt == e.Attempt && text == "" {
+				text, _ = live.text.Load().(string)
 			}
 		}
+		if e.From >= 0 && e.From < e.To && e.To <= len(text) {
+			e.Type, e.Text = "delta", text[e.From:e.To]
+		}
+		e.From, e.To = 0, 0
 	default:
 		return data, nil
 	}

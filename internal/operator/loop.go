@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/agentrun"
@@ -20,8 +21,9 @@ const modelTimeout = 90 * time.Second
 // Only an in-flight request owns preview text (at most 128 KiB). Its
 // progress cursors survive a disconnect, the text never enters PostgreSQL.
 type modelRequest struct {
-	cancel context.CancelFunc
-	deltas sync.Map // SSE cursor to text
+	cancel  context.CancelFunc
+	attempt int
+	text    atomic.Value // immutable string snapshot
 }
 
 func (s *Server) stopRequest(id string) {
@@ -190,7 +192,7 @@ func (s *Server) duringAttempt(ctx context.Context, r Run, apply func(pgx.Tx, bo
 func (s *Server) decide(ctx context.Context, r Run) error {
 	request, cancel := context.WithTimeout(ctx, modelTimeout)
 	defer cancel()
-	live := &modelRequest{cancel: cancel}
+	live := &modelRequest{cancel: cancel, attempt: r.Attempts}
 	s.requests.Store(r.ID, live)
 	defer s.requests.CompareAndDelete(r.ID, live)
 	messages, err := s.messagesForDecision(request, r)
@@ -198,25 +200,23 @@ func (s *Server) decide(ctx context.Context, r Run) error {
 		return err
 	}
 	var pending strings.Builder
+	var from int
 	var last time.Time
 	flush := func() {
-		if pending.Len() == 0 {
+		to := pending.Len()
+		if to == from {
 			return
 		}
-		text := pending.String()
-		pending.Reset()
+		live.text.Store(pending.String())
 		last = time.Now()
 		// Losing a provisional update must not discard a completed decision.
 		_ = s.duringAttempt(request, r, func(tx pgx.Tx, paused bool) error {
 			if paused {
 				return nil
 			}
-			id, err := r.AppendEvent(request, tx, agentrun.Event{Type: "model_progress"})
-			if err == nil {
-				live.deltas.Store(id, text)
-			}
-			return err
+			return r.Emit(request, tx, agentrun.Event{Type: "model_progress", From: from, To: to})
 		})
+		from = to
 	}
 	reply, modelErr := s.provider.Complete(request, messages, tools, func(text string) {
 		pending.WriteString(text)
@@ -225,7 +225,7 @@ func (s *Server) decide(ctx context.Context, r Run) error {
 		}
 	})
 	flush()
-	live.deltas.Clear()
+	live.text.Store("")
 	return s.duringAttempt(ctx, r, func(tx pgx.Tx, paused bool) error {
 		if modelErr != nil {
 			var retry *model.RetryableError

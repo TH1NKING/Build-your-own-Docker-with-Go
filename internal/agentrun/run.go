@@ -38,6 +38,8 @@ func Scan(row pgx.Row) (Run, error) {
 }
 
 type Event struct {
+	From        int       `json:"from,omitempty"`
+	To          int       `json:"to,omitempty"`
 	ExecutionNS int64     `json:"execution_ns,omitempty"`
 	ExecutionID string    `json:"execution_id,omitempty"`
 	Type        string    `json:"type"`
@@ -51,23 +53,16 @@ type Event struct {
 }
 
 func (r Run) Emit(ctx context.Context, tx pgx.Tx, e Event) error {
-	_, err := r.AppendEvent(ctx, tx, e)
-	return err
-}
-
-// AppendEvent returns the durable SSE cursor assigned to this observation.
-func (r Run) AppendEvent(ctx context.Context, tx pgx.Tx, e Event) (int64, error) {
 	e.RunID, e.State, e.Attempt = r.ID, r.State, r.Attempts
 	e.At = time.Now().UTC()
 	e.ExecutionNS = r.ExecutionNS
 	e.Reason, e.AnswerID = r.Reason, r.AnswerID
 	data, err := json.Marshal(e)
 	if err != nil {
-		return 0, err
+		return err
 	}
-	var id int64
-	err = tx.QueryRow(ctx, `INSERT INTO control_plane.agent_run_events(run_id,payload) VALUES ($1,$2) RETURNING id`, r.ID, data).Scan(&id)
-	return id, err
+	_, err = tx.Exec(ctx, `INSERT INTO control_plane.agent_run_events(run_id,payload) VALUES ($1,$2)`, r.ID, data)
+	return err
 }
 
 func (r Run) Finish(ctx context.Context, tx pgx.Tx, state, reason string) error {

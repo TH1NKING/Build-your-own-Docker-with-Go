@@ -153,6 +153,41 @@ func TestOperatorRetryAfterOnWire(t *testing.T) {
 	})
 }
 
+func TestOperatorReplayUsesOnlyCommittedAnswer(t *testing.T) {
+	var calls atomic.Int32
+	const answer = "结果是 37，已完成。"
+	p := reviewServer(t, modelsim.Handler(func(modelsim.Request) modelsim.Reply {
+		if calls.Add(1) == 1 {
+			return modelsim.Reply{Content: "wrong", Truncate: true}
+		}
+		return modelsim.Reply{Content: answer}
+	}))
+	c := createConversation(t, p.api)
+	run := submitMessage(t, c, "try twice")
+	waitForState(t, p.api, run.ID, "succeeded")
+	var text strings.Builder
+	retried := false
+	events := readEvents(t, p.api, run.ID, 0, "")
+	for _, e := range events {
+		if e.Type == "model_retry" {
+			retried = true
+		}
+		if e.Type == "delta" {
+			if !retried {
+				t.Fatal("replayed text from discarded attempt")
+			}
+			text.WriteString(e.Text)
+		}
+	}
+	if text.String() != answer || calls.Load() != 2 {
+		t.Fatalf("replay=%q calls=%d", text.String(), calls.Load())
+	}
+	tail := readEvents(t, p.api, run.ID, events[1].Cursor, "")
+	if !reflect.DeepEqual(tail, events[2:]) {
+		t.Fatal("positive cursor changed the replay")
+	}
+}
+
 func TestOperatorProvisionalTextIsLiveOnly(t *testing.T) {
 	bin := buildControlPlane(t)
 	for _, action := range []string{"truncate", "cancel", "restart"} {
