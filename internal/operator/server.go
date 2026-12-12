@@ -11,12 +11,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/model"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-type server struct {
-	db *pgxpool.Pool
+type Server struct {
+	provider *model.Client
+	db       *pgxpool.Pool
 }
 
 type Conversation struct {
@@ -33,14 +35,20 @@ type Message struct {
 	CreatedAt      time.Time `json:"created_at"`
 }
 
-func NewHandler(db *pgxpool.Pool) http.Handler {
-	s := &server{db: db}
+func New(db *pgxpool.Pool, provider *model.Client) *Server {
+	return &Server{db: db, provider: provider}
+}
+
+func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /operator/v1/conversations", s.create)
 	mux.HandleFunc("GET /operator/v1/conversations", s.list)
 	mux.HandleFunc("GET /operator/v1/conversations/{id}", s.read)
 	mux.HandleFunc("GET /operator/v1/conversations/{id}/messages", s.messages)
 	mux.HandleFunc("POST /operator/v1/conversations/{id}/messages", s.submit)
+	mux.HandleFunc("GET /operator/v1/conversations/{id}/runs", s.runs)
+	mux.HandleFunc("GET /operator/v1/runs/{id}", s.run)
+	mux.HandleFunc("GET /operator/v1/runs/{id}/events", s.events)
 	// A loopback listener alone does not protect against DNS rebinding.
 	return http.NewCrossOriginProtection().Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host, _, err := net.SplitHostPort(r.Host)
@@ -89,7 +97,7 @@ func decode(w http.ResponseWriter, r *http.Request, dst any) bool {
 	return true
 }
 
-func (s *server) create(w http.ResponseWriter, r *http.Request) {
+func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 	var in *struct {
 		Title string `json:"title"`
 	}
@@ -106,7 +114,7 @@ func (s *server) create(w http.ResponseWriter, r *http.Request) {
 	result(w, 201, c, err)
 }
 
-func (s *server) list(w http.ResponseWriter, r *http.Request) {
+func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.db.Query(r.Context(), `SELECT id,title,created_at FROM control_plane.conversations ORDER BY created_at DESC,id`)
 	if err != nil {
 		fail(w, 503, "database_unavailable")
@@ -116,13 +124,13 @@ func (s *server) list(w http.ResponseWriter, r *http.Request) {
 	result(w, 200, items, err)
 }
 
-func (s *server) read(w http.ResponseWriter, r *http.Request) {
+func (s *Server) read(w http.ResponseWriter, r *http.Request) {
 	var c Conversation
 	err := s.db.QueryRow(r.Context(), `SELECT id,title,created_at FROM control_plane.conversations WHERE id=$1`, r.PathValue("id")).Scan(&c.ID, &c.Title, &c.CreatedAt)
 	result(w, 200, c, err)
 }
 
-func (s *server) messages(w http.ResponseWriter, r *http.Request) {
+func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 	ctx, id := r.Context(), r.PathValue("id")
 	rows, err := s.db.Query(ctx, `SELECT id,conversation_id,role,content,created_at FROM control_plane.messages
         WHERE conversation_id=$1 ORDER BY id`, id)
@@ -137,7 +145,7 @@ func (s *server) messages(w http.ResponseWriter, r *http.Request) {
 	result(w, 200, messages, err)
 }
 
-func (s *server) submit(w http.ResponseWriter, r *http.Request) {
+func (s *Server) submit(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Content string `json:"content"`
 	}
@@ -148,9 +156,5 @@ func (s *server) submit(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "invalid_content")
 		return
 	}
-	var m Message
-	err := s.db.QueryRow(r.Context(), `INSERT INTO control_plane.messages(conversation_id,role,content)
-        SELECT id,'user',$2 FROM control_plane.conversations WHERE id=$1
-        RETURNING id,conversation_id,role,content,created_at`, r.PathValue("id"), in.Content).Scan(&m.ID, &m.ConversationID, &m.Role, &m.Content, &m.CreatedAt)
-	result(w, 201, m, err)
+	s.admit(w, r, in.Content)
 }

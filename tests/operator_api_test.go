@@ -4,20 +4,22 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"github.com/TH1NKING/Build-your-own-Docker-with-Go/tests/modelsim"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os/exec"
 	"strings"
 	"testing"
 	"time"
 )
 
-func startOperator(t *testing.T, binary, database string) (string, func()) {
+func startOperator(t *testing.T, binary, database, provider string) (string, func()) {
 	t.Helper()
 	ctx, stop := context.WithCancel(t.Context())
 	cert, key, _ := controlPlaneCertificate(t)
 	cmd := exec.CommandContext(ctx, binary, "--listen=127.0.0.1:0", "--operator-listen=127.0.0.1:0", "--tls-cert", cert, "--tls-key", key)
-	cmd.Env = migrationEnvironment(database)
+	cmd.Env = append(migrationEnvironment(database), "AGENT_MODEL_BASE_URL="+provider+"/v1", "AGENT_MODEL_NAME=test", "AGENT_MODEL_CREDENTIAL=")
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -76,7 +78,9 @@ func operatorRequest(t *testing.T, method, url, body string, want int, target an
 func TestOperatorConversationsSurviveRestart(t *testing.T) {
 	_, db := workerCredentialStore(t)
 	binary := buildControlPlane(t)
-	api, stop := startOperator(t, binary, db)
+	provider := httptest.NewServer(modelsim.Handler(func(req modelsim.Request) modelsim.Reply { return modelsim.Reply{Content: "received"} }))
+	defer provider.Close()
+	api, stop := startOperator(t, binary, db, provider.URL)
 	for _, external := range []string{"Origin", "Host"} {
 		req, err := http.NewRequestWithContext(t.Context(), "POST", api+"/conversations", strings.NewReader("{}"))
 		if err != nil {
@@ -105,11 +109,13 @@ func TestOperatorConversationsSurviveRestart(t *testing.T) {
 		t.Fatalf("unexpected conversations: %+v %+v", c, other)
 	}
 	messages := "/conversations/" + c.ID + "/messages"
-	operatorRequest(t, "POST", api+messages, `{"content":"[12, -3]"}`, 201, nil)
+	var run struct{ ID string }
+	operatorRequest(t, "POST", api+messages, `{"content":"[12, -3]"}`, 202, &run)
+	waitForState(t, api, run.ID, "succeeded")
 	operatorRequest(t, "POST", api+messages, `{"role":"assistant","content":"injected"}`, 400, nil)
 	operatorRequest(t, "POST", api+messages, `{"content":"   "}`, 400, nil)
 	stop()
-	api, _ = startOperator(t, binary, db)
+	api, _ = startOperator(t, binary, db, provider.URL)
 	var list []conversation
 	operatorRequest(t, "GET", api+"/conversations", "", 200, &list)
 	if len(list) != 2 || list[0] != other || list[1] != c {
@@ -122,7 +128,7 @@ func TestOperatorConversationsSurviveRestart(t *testing.T) {
 	}
 	var history []struct{ Role, Content string }
 	operatorRequest(t, "GET", api+messages, "", 200, &history)
-	if len(history) != 1 || history[0].Role != "user" || history[0].Content != "[12, -3]" {
+	if len(history) != 2 || history[1].Role != "assistant" || history[1].Content != "received" || history[0].Role != "user" || history[0].Content != "[12, -3]" {
 		t.Fatalf("messages: %+v", history)
 	}
 	operatorRequest(t, "GET", api+"/conversations/"+other.ID+"/messages", "", 200, &history)

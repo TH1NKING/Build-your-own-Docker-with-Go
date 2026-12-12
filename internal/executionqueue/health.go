@@ -17,7 +17,7 @@ func (s *Store) CheckReady(ctx context.Context) error {
 	defer closeConnection(conn)
 	notReady := errors.New("Control Plane database schema is not ready; run agentctl migrate")
 	var version int
-	if err := conn.QueryRow(ctx, `SELECT COALESCE(MAX(version),0) FROM public.agentctl_schema_migrations`).Scan(&version); err != nil || version < 6 {
+	if err := conn.QueryRow(ctx, `SELECT COALESCE(MAX(version),0) FROM public.agentctl_schema_migrations`).Scan(&version); err != nil || version < 7 {
 		return notReady
 	}
 	workers, err := conn.Query(ctx, `SELECT credential_sha256,id,credential_generation,created_at,expires_at,revoked_at,sandbox_capacity FROM control_plane.worker_nodes LIMIT 0`)

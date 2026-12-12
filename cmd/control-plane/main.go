@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/executionqueue"
+	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/model"
 	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/operator"
 	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/workerapi"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -104,6 +105,10 @@ func run(arguments []string) error {
 	var private *http.Server
 	var local net.Listener
 	if *operatorListen != "" {
+		provider, err := model.New(os.Getenv("AGENT_MODEL_BASE_URL"), os.Getenv("AGENT_MODEL_NAME"), os.Getenv("AGENT_MODEL_CREDENTIAL"))
+		if err != nil {
+			return err
+		}
 		db, err := pgxpool.New(ctx, os.Getenv("AGENT_DATABASE_URL"))
 		if err != nil {
 			return errors.New("invalid Operator database configuration")
@@ -114,7 +119,12 @@ func run(arguments []string) error {
 			return errors.New("cannot bind loopback Operator API listener")
 		}
 		defer local.Close()
-		private = &http.Server{Handler: operator.NewHandler(db), ReadHeaderTimeout: 5 * time.Second,
+		app := operator.New(db, provider)
+		loopCtx, stopLoop := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() { defer close(done); app.Run(loopCtx) }()
+		defer func() { stopLoop(); <-done }()
+		private = &http.Server{Handler: app.Handler(), BaseContext: func(net.Listener) context.Context { return loopCtx }, ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 		defer private.Close()
 	}
