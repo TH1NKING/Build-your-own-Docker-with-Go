@@ -29,6 +29,13 @@ test-worker-api:
 test-worker-execution:
 	bash tests/run-worker-execution-linux.sh
 
+.PHONY: agent-demo test-agent-browser
+agent-demo:
+	bash tests/run-worker-execution-linux.sh --agent-demo
+
+test-agent-browser:
+	bash tests/run-worker-execution-linux.sh --agent-browser
+
 build:
 	go build ./...
 

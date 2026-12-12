@@ -7,6 +7,11 @@ set -euo pipefail
 repository_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$repository_root/tests/run-worker-demo-linux.sh"
 suite=acceptance
+if [[ $# == 1 && ( "$1" == --agent-demo || "$1" == --agent-browser ) ]]; then
+  suite="${1#--}"
+  test_selector='^TestAgentConsoleDemo$'
+  required_tests=(TestAgentConsoleDemo)
+else
 if [[ $# != 0 ]]; then
   if [[ $# != 2 || "$1" != --demo ]]; then
     echo "Usage: $0 [--demo normal|capacity|recovery|expiry|all]" >&2
@@ -20,6 +25,7 @@ fi
 test_selector="$(worker_demo_selector "$suite")"
 required_inventory="$(worker_demo_required_tests "$suite")"
 mapfile -t required_tests <<< "$required_inventory"
+fi
 [[ -n "${AGENT_TEST_DATABASE_URL:-}" ]] || {
   echo 'AGENT_TEST_DATABASE_URL must point to a dedicated test PostgreSQL instance' >&2
   exit 1
@@ -74,6 +80,17 @@ done
 
 privilege=()
 if [[ "$EUID" != 0 ]]; then privilege=(sudo -n); fi
+driver_port=
+timeout=300s
+if [[ "$suite" == agent-demo ]]; then timeout=31m; fi
+if [[ "$suite" == agent-browser ]]; then
+  [[ "$EUID" != 0 ]] || { echo 'Launch browser acceptance as an unprivileged operator with sudo access.' >&2; exit 1; }
+  command -v chromedriver >/dev/null || { echo 'ChromeDriver is required' >&2; exit 1; }
+  driver_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
+  chromedriver --port="$driver_port" > "$log_dir/chromedriver.log" 2>&1 &
+  driver_pid=$!
+  trap 'kill "$driver_pid" 2>/dev/null || true; wait "$driver_pid" || true' EXIT
+fi
 {
   cat -- "$repository_root/tests/sandbox-cgroup-fixture.sh"
   printf '\nexport AGENT_TEST_DATABASE_URL=%q\n' "$AGENT_TEST_DATABASE_URL"
@@ -95,13 +112,17 @@ if [[ "$EUID" != 0 ]]; then privilege=(sudo -n); fi
     export WORKER_CLI=/tmp/worker-bin/worker CONTROL_PLANE_CLI=/tmp/worker-bin/control-plane
     export PROFILE_BUNDLE_CLI=/tmp/worker-bin/profile-bundle SANDBOX_EXECUTION_BUNDLE=/tmp/worker-bin/python.bundle
     uname -sr
-    /tmp/worker-bin/t05-tests -test.v -test.run="$3" -test.timeout=300s
-  ' worker-execution "$sandbox_bin_dir" "${SANDBOX_TEST_CGROUP_PARENT:-}" "$test_selector" \
+    export AGENT_TEST_DRIVER_PORT="$4"
+    /tmp/worker-bin/t05-tests -test.v -test.run="$3" -test.timeout="$5"
+  ' worker-execution "$sandbox_bin_dir" "${SANDBOX_TEST_CGROUP_PARENT:-}" "$test_selector" "$driver_port" "$timeout" \
   2>&1 | tee "$log_dir/execution.log"
 
 worker_require_passing_tests "$log_dir/execution.log" "${required_tests[@]}"
 if [[ "$suite" == acceptance ]]; then
   printf '%s\n' 'T24_WORKER_EXECUTION_PASS' | tee "$log_dir/result.log"
+elif [[ "$suite" == agent-browser ]]; then
+  grep -q '^AGENT_BROWSER_PASS$' "$log_dir/execution.log"
+  printf '%s\n' 'AGENT_CONSOLE_BROWSER_VERIFIED' | tee "$log_dir/result.log"
 else
   printf 'WORKER_DEMO_%s_PASS (%d required tests, no skips)\n' "${suite^^}" "${#required_tests[@]}" | tee "$log_dir/result.log"
 fi

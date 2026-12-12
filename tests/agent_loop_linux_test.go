@@ -20,6 +20,7 @@ func sumScenario(r modelsim.Request) modelsim.Reply {
 	if last.Role == "user" {
 		return pythonReply("save", `import json, sys
 values = json.load(sys.stdin)
+assert isinstance(values,list) and all(type(n) is int for n in values)
 with open("numbers.json", "x") as f:
     json.dump(values, f)
 print(len(values))`, last.Content)

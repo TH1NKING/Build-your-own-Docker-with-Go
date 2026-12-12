@@ -1,0 +1,162 @@
+//go:build linux && sandbox_root && profilebundle_root
+
+package workspace_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/TH1NKING/Build-your-own-Docker-with-Go/tests/modelsim"
+)
+
+// Manual and browser acceptance share the same Linux process fixture.
+// Delays leave enough time to inspect a live stream and refresh mid-Run.
+func TestAgentConsoleDemo(t *testing.T) {
+	lab := newAgentLab(t, func(r modelsim.Request) modelsim.Reply {
+		last := r.Messages[len(r.Messages)-1]
+		if last.Role == "user" {
+			var values []int
+			if json.Unmarshal([]byte(last.Content), &values) != nil || values == nil {
+				return modelsim.Reply{Content: "本地演示接受 JSON 整数数组，例如 [9, -2, 15]。"}
+			}
+		}
+		reply := sumScenario(r)
+		reply.Delay = 350 * time.Millisecond
+		if last.ToolCallID == "save" {
+			reply.Delay = 1400 * time.Millisecond
+		}
+		return reply
+	})
+	lab.startWorker()
+	origin := strings.TrimSuffix(lab.api, "/operator/v1")
+	fmt.Printf("AGENT_CONSOLE_URL=%s/\n", origin)
+	if port := os.Getenv("AGENT_TEST_DRIVER_PORT"); port != "" {
+		browserAcceptance(t, origin, port)
+		lab.cleaned(t)
+		fmt.Println("AGENT_BROWSER_PASS")
+		return
+	}
+	fmt.Println("Submit a JSON integer array. Press Enter in this terminal to stop the disposable demo (30 minute limit).")
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt)
+	defer signal.Stop(stop)
+	if tty, err := os.Open("/dev/tty"); err == nil {
+		defer tty.Close()
+		go func() {
+			var buf [1]byte
+			if n, _ := tty.Read(buf[:]); n > 0 {
+				stop <- os.Interrupt
+			}
+		}()
+	}
+	select {
+	case <-stop:
+	case <-time.After(30 * time.Minute):
+	}
+}
+
+// ChromeDriver runs as the invoking operator, outside the privileged fixture.
+// Use the browser's element and navigation commands for all operator actions.
+func browserAcceptance(t *testing.T, origin, port string) {
+	t.Helper()
+	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+		t.Fatal(err)
+	}
+	base := "http://127.0.0.1:" + port
+	client := &http.Client{Timeout: 25 * time.Second}
+	command := func(method, path string, payload any) json.RawMessage {
+		t.Helper()
+		raw, _ := json.Marshal(payload)
+		req, err := http.NewRequestWithContext(t.Context(), method, base+path, bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		response, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		data, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+		if err != nil || response.StatusCode != 200 {
+			t.Fatalf("WebDriver %s: HTTP %d %v %s", path, response.StatusCode, err, data)
+		}
+		var envelope struct{ Value json.RawMessage }
+		if err := json.Unmarshal(data, &envelope); err != nil {
+			t.Fatal(err)
+		}
+		return envelope.Value
+	}
+	var session struct {
+		ID string `json:"sessionId"`
+	}
+	caps := map[string]any{"browserName": "chrome", "goog:chromeOptions": map[string]any{
+		"args": []string{"--headless=new", "--window-size=1400,920", "--disable-dev-shm-usage", "--lang=zh-CN"}}}
+	data := command("POST", "/session", map[string]any{"capabilities": map[string]any{"alwaysMatch": caps}})
+	if json.Unmarshal(data, &session) != nil || session.ID == "" {
+		t.Fatal("Chrome did not start")
+	}
+	base += "/session/" + session.ID
+	defer command("DELETE", "", nil)
+	inspect := func(expression string) string {
+		return string(command("POST", "/execute/sync", map[string]any{"script": "return " + expression, "args": []any{}}))
+	}
+	wait := func(expression string) {
+		t.Helper()
+		deadline := time.Now().Add(15 * time.Second)
+		for inspect(expression) != "true" {
+			if time.Now().After(deadline) {
+				t.Fatalf("browser waiting for %s, page: %s", expression, inspect("document.body.innerText"))
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	element := func(selector string) string {
+		var entry map[string]string
+		value := command("POST", "/element", map[string]string{"using": "css selector", "value": selector})
+		if err := json.Unmarshal(value, &entry); err != nil {
+			t.Fatal(err)
+		}
+		return "/element/" + entry["element-6066-11e4-a52e-4f735466cecf"]
+	}
+	click := func(selector string) { command("POST", element(selector)+"/click", struct{}{}) }
+	submit := func(data string) {
+		wait("!document.querySelector('#prompt').disabled && !document.querySelector('#send').disabled")
+		command("POST", element("#prompt")+"/value", map[string]string{"text": data})
+		click("#send")
+	}
+	command("POST", "/url", map[string]string{"url": origin})
+	wait("!!document.querySelector('.welcome')")
+	click("#new")
+	wait("!!document.querySelector('nav a[aria-current]')")
+	for i, values := range [][]int{{7, -4, 19, 2}, {100, -27, 5}} {
+		raw, _ := json.Marshal(values)
+		expected := 0
+		for _, n := range values {
+			expected += n
+		}
+		submit(string(raw))
+		wait("document.querySelector('details:last-of-type ol')?.innerText.includes('收到执行结果') === true")
+		command("POST", "/refresh", struct{}{})
+		wait(fmt.Sprintf("document.querySelectorAll('.assistant .content').length === %d", i+1))
+		if got := inspect("Array.from(document.querySelectorAll('.assistant .content')).at(-1).textContent"); got != strconv.Quote("总和为 "+strconv.Itoa(expected)) {
+			t.Fatalf("browser input=%s: got %s", raw, got)
+		}
+		t.Logf("Chrome: %s -> %d after refresh", raw, expected)
+	}
+	submit("[11,22]")
+	wait("!document.querySelector('#cancel').hidden")
+	click("#cancel")
+	wait("document.querySelector('#status').innerText === '已取消'")
+	command("POST", "/refresh", struct{}{})
+	wait("document.querySelector('#status').innerText === '已取消' && document.querySelectorAll('.assistant').length === 2")
+}
