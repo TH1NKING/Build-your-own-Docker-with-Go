@@ -41,11 +41,11 @@ agentctl migrate [--status] [--timeout 1m] [--migrations-dir DIRECTORY]
 成功时退出码为 0，标准输出为一行：
 
 ```text
-schema_version=10 applied=10
+schema_version=11 applied=11
 ```
 
 `schema_version` 是当前数据库版本，`applied` 是本次成功应用的文件数量。
-重复执行已经完成的迁移输出 `schema_version=10 applied=0`。
+重复执行已经完成的迁移输出 `schema_version=11 applied=0`。
 `--status` 的 `applied` 总是 0；空库输出 `schema_version=0 applied=0`。
 超时覆盖整次运行，不会在每份文件开始时重新获得一整分钟。
 取消时主动向 PostgreSQL 发送 CancelRequest；网络回退最多额外等待 2 秒，
@@ -68,9 +68,10 @@ schema_version=10 applied=10
 0008_agent_steps.sql
 0009_run_sandboxes.sql
 0010_execution_time.sql
+0011_model_recovery.sql
 ```
 
-从版本 5 升级时请先让旧 Worker 排空工作，应用迁移后再使用同版 Control Plane、Worker 和 Supervisor。0009 引入多步 Execution 交接，0010 在提交时固定每个 Run 的累计时间预算。
+从版本 5 升级时请先让旧 Worker 排空工作，应用迁移后再使用同版 Control Plane、Worker 和 Supervisor。0009 引入多步 Execution 交接，0010 在提交时固定每个 Run 的累计时间预算，0011 按数据库时间判断租约并保存恢复期间的模型决策。已部署版本 10 时，请先停止接收新任务并排空未结束的 Run，再升级数据库和全部二进制。迁移不改写历史终态和旧事件。
 
 runner 在 `public.agentctl_schema_migrations` 保存成功版本、文件名及 SQL 的 SHA-256。
 建立这张版本表属于迁移基础设施 bootstrap，不占用一个业务 schema 版本。

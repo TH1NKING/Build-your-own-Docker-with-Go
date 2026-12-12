@@ -6,7 +6,7 @@ T27 / #33 增加持久容量预留与有界并发；T31 / #37 增加同 Worker�
 
 ## 启动与凭据
 
-先配置 Control Plane 的 `AGENT_DATABASE_URL` 并运行 `agentctl migrate`。启动要求迁移版本至少为 10。升级时先排空旧 Worker，再运行迁移并替换同版二进制。
+先配置 Control Plane 的 `AGENT_DATABASE_URL` 并运行 `agentctl migrate`。启动要求迁移版本至少为 11。升级时先排空旧 Worker，再运行迁移并替换同版二进制。
 
 ```sh
 agentctl worker provision --id worker-home --expires-at 2030-12-01T00:00:00Z
@@ -76,6 +76,12 @@ HTTP 读头期限 5 秒，读写期限 35 秒，最多 64 个并发请求、每�
 客户端最多读取 64 KiB 的成功响应。心跳等 JSON 响应的传输截断或响应体超时可重试；完整非法 JSON、错误身份、未知字段和超限响应不能通过重试分类绕过验证。报告链路自身发现断连时会主动触发心跳检查，不必等下一次周期心跳超时；只有报告接口失败而心跳仍健康时，报告预算继续消耗。
 
 心跳确认 `completed` 后停止续租，此后等待该结果的精确 ACK 一律消耗报告预算。即使确认持续丢失也会有界清理、释放容量；已经持久化的结果不被改写或重新执行。
+
+## 结果确认和复用
+
+对来自 Agent Run 的任务，Control Plane 在一次事务内保存不可变结果、工具摘要、累计耗时和有序事件，再回复 `204`。取消和报告都先锁定同一 Run，再锁定 Execution。结果确认丢失后重报相同快照，不重复计时，不重复生成结果事件。若已耗尽预算，同一事务也会提交终态。
+
+只有收到 `204` 后，Worker 才通过受限的 Supervisor socket 调用 `acknowledge_execution_result`，释放本地快照。原 Execution ID 仍不可重用。未确认结果、单独通过 Supervisor 运行的任务继续保留原有读取和销毁语义。共享结果空间已满时，只有明确在启动前返回的 `execution_result_capacity` 允许等待并在同一租约下重新申请。等待期间保持心跳和取消能力。结果不明时不重发 Python。
 
 ## 事务与失败语义
 

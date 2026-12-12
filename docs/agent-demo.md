@@ -70,6 +70,8 @@ bin/control-plane --listen 127.0.0.1:8443 \
 
 ## 代码阅读顺序
 
-从 `internal/operator/runs.go` 的提交事务和事件游标开始，沿 `loop.go` 的模型决策、`python.go` 的参数解析、`steps.go` 的派发与回传，进入 `internal/executionqueue/continuation.go` 的同一槽位交接。Worker 用 `runStep` 复用一个 Sandbox，Supervisor 为每次执行创建独立子 cgroup。执行结束时先回收进程，再保留 Workspace 供下一步使用。最终回答、失败和取消都会关闭后续派发。只有确认本地销毁后才能真正释放槽位。
+从 `internal/operator/runs.go` 的提交事务和事件游标开始，沿 `loop.go` 的模型决策、`python.go` 的参数解析、`steps.go` 的派发与回传，进入 `internal/executionqueue/continuation.go` 的同一槽位交接。Worker 用 `runStep` 复用一个 Sandbox，Supervisor 为每次执行创建独立子 cgroup。结果确认后，Supervisor 释放已持久化的快照并保留执行 ID，未确认的快照仍可读取。执行结束时先回收进程，再保留 Workspace 供下一步使用。最终回答、失败和取消都会关闭后续派发。只有确认本地销毁后才能真正释放槽位。
+
+从旧版本升级时请排空未结束的 Run，执行迁移至版本 11，并使用同版 Control Plane、Worker 和 Supervisor。
 
 当前版本保留最近 64 条、合计至多 96 KiB 的消息上下文，以及活跃 Run 的决策和有界结果。历史消息仍可通过 API 读取。长历史摘要、Conversation 附件授权与上传、Run Artifact 下载和持久化策略另有任务。当前只做附件 ID 格式校验，非空附件列表不会派发。模型也不能修改 Profile、网络、身份、挂载、环境变量或资源预算。

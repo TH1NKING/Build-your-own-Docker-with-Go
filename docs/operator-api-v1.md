@@ -49,6 +49,16 @@ staging land. Each Run permits eight calls. Read `tool_calls`, `execution_ns`
 and `budget_ns` for progress. The last two are nanoseconds. The default
 `--run-execution-budget=10m` applies to newly admitted Runs.
 
+A reserved Sandbox remains subject to its recovery deadline during model
+requests. When the Worker goes into recovery, a complete model response
+can be held privately (`decision_held`). The original Worker must restore
+the same live Sandbox before the decision is published or dispatched.
+The `recovered` event marks this transition. The decision survives a
+Control Plane restart without another model request. Cancellation discards
+it. Once the recovery deadline passes, the outcome is `worker_lost`, even
+between background sweeps. An already acknowledged result and its charge
+remain in the timeline regardless of the later outcome.
+
 Each model attempt has a 90 s deadline.
 A Control Plane that restarts during the request can retry after 95 s. The
 attempt is already charged. The cap is three attempts per decision, twelve

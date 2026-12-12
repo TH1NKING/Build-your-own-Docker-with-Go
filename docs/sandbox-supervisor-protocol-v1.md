@@ -237,7 +237,8 @@ invalid UTF-8, missing required fields, and malformed JSON are rejected.
 ## Request
 
 The closed operation set is `create_sandbox`, `execute_python`,
-`get_execution_result`, and `destroy_sandbox`. Creation:
+`get_execution_result`, `acknowledge_execution_result`, `inspect_sandbox`,
+and `destroy_sandbox`. Creation:
 
 ```json
 {
@@ -381,7 +382,17 @@ leaving the Sandbox alive. These bounds cover retained output and entry count,
 not total process RSS: JSON encoding/decoding and concurrent response delivery
 also use bounded transient memory.
 
-Results survive subsequent Executions and automatic Sandbox teardown, including
+For a Run-scoped Execution, the Worker may explicitly acknowledge a snapshot
+after the Control Plane has committed it. The `acknowledge_execution_result`
+operation accepts the same strict `sandbox_id` and `execution_id` pair as
+`get_execution_result` and returns that pair. It releases the local result
+slot and byte reservation, without resetting the cumulative extraction
+budget. An acknowledged snapshot is no longer available for local reads.
+Its ID remains reserved on the live Sandbox to prevent replay. Repeating
+the acknowledgement is harmless. At most 64 acknowledged IDs are retained
+per Sandbox, above the Agent Run limit of eight.
+
+Unacknowledged results survive subsequent Executions and automatic Sandbox teardown, including
 Init loss. Successful explicit `destroy_sandbox` releases that Sandbox's result
 slots even if its processes were already gone. Failed cleanup retains results
 for inspection and retry. Supervisor exit loses this local temporary store;
