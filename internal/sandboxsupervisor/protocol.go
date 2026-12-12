@@ -10,6 +10,7 @@ const (
 	OperationExecutePython      = "execute_python"
 	OperationDestroySandbox     = "destroy_sandbox"
 	OperationGetExecutionResult = "get_execution_result"
+	OperationAcknowledgeResult  = "acknowledge_execution_result"
 	OperationInspectSandbox     = "inspect_sandbox"
 )
 
@@ -98,6 +99,12 @@ type GetExecutionResultResponse struct {
 	RequestID string               `json:"request_id"`
 	Result    *ExecutePythonResult `json:"result"`
 	Error     *ProtocolError       `json:"error"`
+}
+
+type AcknowledgeResultRequest struct {
+	RequestID   string
+	SandboxID   string
+	ExecutionID string
 }
 
 type ExecutePythonResult struct {

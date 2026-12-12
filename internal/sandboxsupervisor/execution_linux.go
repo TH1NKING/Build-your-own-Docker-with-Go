@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -58,6 +59,9 @@ func (creator *sandboxCreator) execute(operation *controlOperation, parameters e
 		return nil, ErrorCodeSandboxBusy
 	}
 	defer sandbox.execution.Unlock()
+	if slices.Contains(sandbox.acknowledged, parameters.ExecutionID) {
+		return nil, ErrorCodeExecutionExists
+	}
 	reference := executionResultReference{SandboxID: parameters.SandboxID, ExecutionID: parameters.ExecutionID}
 	budget := creator.config.ResourceBudget
 	extractionBytes := budget.Extraction.allowance(parameters.OutputPaths, sandbox.extractedBytes)

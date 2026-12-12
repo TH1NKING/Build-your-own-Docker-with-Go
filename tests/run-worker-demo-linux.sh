@@ -41,7 +41,7 @@ worker_demo_required_tests() {
       printf '%s\n' TestWorkerExecutionAgentWaitSurvivesRestart TestWorkerExecutionAgentCapacity TestWorkerExecutionAgentColdSandbox
       printf '%s\n' TestWorkerExecutionAgentCancel TestWorkerExecutionAgentRecover TestWorkerExecutionAgentWorkerLost
       printf '%s\n' TestWorkerExecutionAgentModelAttemptCeiling
-      printf '%s\n' TestWorkerExecutionAgentResultPressure
+      printf '%s\n' TestWorkerExecutionAgentResultPressure TestWorkerExecutionAgentWaitsForResultSpace
       printf '%s\n' \
         TestWorkerExecutionRunsPythonAndReportsItsBoundedResult \
         TestWorkerExecutionRetriesLostAcknowledgementWithoutRunningPythonAgain \

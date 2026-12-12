@@ -204,21 +204,9 @@ func (node *Node) runStep(ctx context.Context, lease workerapi.Lease, sandboxID 
 			return nil, fmt.Errorf("create Worker Sandbox rejected: %s", created.Error.Code)
 		}
 	}
-	if err := node.waitForAuthority(leaseCtx, lease); err != nil {
+	result, err := node.execute(leaseCtx, lease, sandboxID)
+	if err != nil {
 		return nil, err
-	}
-	response, executionErr := node.supervisor.ExecutePython(leaseCtx, sandboxsupervisor.ExecutePythonRequest{
-		RequestID: "execute-" + lease.ExecutionID, SandboxID: sandboxID, ExecutionID: lease.ExecutionID,
-		Source: lease.Source, Stdin: lease.Stdin, OutputPaths: lease.OutputPaths, RemainingNS: lease.RemainingNS,
-	})
-	result := response.Result
-	if executionErr != nil || (response.Error != nil && response.Error.Code == sandboxsupervisor.ErrorCodeExecutionExists) {
-		return nil, errors.Join(ErrExecutionUncertain, executionErr)
-	} else if response.Error != nil {
-		return nil, fmt.Errorf("Supervisor Execution rejected: %s", response.Error.Code)
-	}
-	if result == nil || result.ExecutionID != lease.ExecutionID {
-		return nil, ErrExecutionUncertain
 	}
 	// Client decoding owns these bytes. Keep the exact immutable snapshot until
 	// acknowledgement; neither retries nor cleanup synthesize another result.
@@ -235,6 +223,12 @@ func (node *Node) runStep(ctx context.Context, lease workerapi.Lease, sandboxID 
 		}
 		if err == nil {
 			if lease.RunScoped {
+				err := node.supervisor.AcknowledgeResult(leaseCtx, sandboxsupervisor.AcknowledgeResultRequest{
+					RequestID: lease.ExecutionID, SandboxID: sandboxID, ExecutionID: lease.ExecutionID,
+				})
+				if err != nil {
+					return nil, errors.Join(ErrWorkerLost, err)
+				}
 				return node.waitNext(monitor, lease, sandboxID)
 			}
 			return nil, nil
@@ -248,6 +242,40 @@ func (node *Node) runStep(ctx context.Context, lease workerapi.Lease, sandboxID 
 		if remaining <= 0 {
 			return nil, errors.New("immutable Execution Result reporting budget exhausted")
 		}
+	}
+}
+
+func (node *Node) execute(ctx context.Context, lease workerapi.Lease, sandboxID string) (*sandboxsupervisor.ExecutePythonResult, error) {
+	for {
+		if err := node.waitForAuthority(ctx, lease); err != nil {
+			return nil, err
+		}
+		response, err := node.supervisor.ExecutePython(ctx, sandboxsupervisor.ExecutePythonRequest{
+			RequestID: lease.ExecutionID, SandboxID: sandboxID, ExecutionID: lease.ExecutionID,
+			Source: lease.Source, Stdin: lease.Stdin, OutputPaths: lease.OutputPaths, RemainingNS: lease.RemainingNS,
+		})
+		if err != nil {
+			return nil, errors.Join(ErrExecutionUncertain, err)
+		}
+		if response.Error != nil {
+			switch response.Error.Code {
+			case sandboxsupervisor.ErrorCodeResultCapacity:
+				// This explicit refusal occurs before launching any Workload.
+				// Recheck the same lease after a slot becomes available.
+				if err := pause(ctx, node.config.RetryInterval); err != nil {
+					return nil, err
+				}
+				continue
+			case sandboxsupervisor.ErrorCodeExecutionExists:
+				return nil, ErrExecutionUncertain
+			default:
+				return nil, fmt.Errorf("Supervisor Execution rejected: %s", response.Error.Code)
+			}
+		}
+		if response.Result == nil || response.Result.ExecutionID != lease.ExecutionID {
+			return nil, ErrExecutionUncertain
+		}
+		return response.Result, nil
 	}
 }
 

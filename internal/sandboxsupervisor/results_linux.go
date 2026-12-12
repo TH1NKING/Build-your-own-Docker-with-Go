@@ -4,6 +4,7 @@ package sandboxsupervisor
 
 import (
 	"encoding/json"
+	"slices"
 	"sync"
 )
 
@@ -97,7 +98,44 @@ func (store *executionResultStore) removeSandbox(sandboxID string) {
 	}
 }
 
-func (service *server) getExecutionResultResponse(requestID string, raw json.RawMessage) responseEnvelope {
+// Acknowledged IDs prevent replay without pinning stdout, stderr or files.
+// A live Sandbox may acknowledge at most 64 IDs (Agent Runs use at most 8).
+func (creator *sandboxCreator) acknowledge(reference executionResultReference) ErrorCode {
+	creator.mu.Lock()
+	sandbox := creator.active[reference.SandboxID]
+	if sandbox == nil || sandbox.terminating {
+		creator.mu.Unlock()
+		return ErrorCodeSandboxNotFound
+	}
+	locked := sandbox.execution.TryLock()
+	creator.mu.Unlock()
+	if !locked {
+		return ErrorCodeSandboxBusy
+	}
+	defer sandbox.execution.Unlock()
+	if slices.Contains(sandbox.acknowledged, reference.ExecutionID) {
+		return ""
+	}
+	store := &creator.results
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	slot, ok := store.slots[reference]
+	if !ok {
+		return ErrorCodeResultNotFound
+	}
+	if slot.result == nil {
+		return ErrorCodeResultNotReady
+	}
+	if len(sandbox.acknowledged) >= maximumRetainedExecutionResults {
+		return ErrorCodeResultCapacity
+	}
+	sandbox.acknowledged = append(sandbox.acknowledged, reference.ExecutionID)
+	store.reservedBytes -= slot.reservedBytes
+	delete(store.slots, reference)
+	return ""
+}
+
+func (service *server) resultResponse(requestID string, raw json.RawMessage, operation string) responseEnvelope {
 	var reference executionResultReference
 	if err := decodeStrictJSON(raw, &reference, "sandbox_id", "execution_id"); err != nil || reference.SandboxID == "" || reference.ExecutionID == "" {
 		return protocolErrorResponse(requestID, ErrorCodeMalformedRequest)
@@ -107,6 +145,12 @@ func (service *server) getExecutionResultResponse(requestID string, raw json.Raw
 	}
 	if !service.creator.enabled() {
 		return protocolErrorResponse(requestID, ErrorCodeOperationUnavailable)
+	}
+	if operation == OperationAcknowledgeResult {
+		if code := service.creator.acknowledge(reference); code != "" {
+			return protocolErrorResponse(requestID, code)
+		}
+		return responseEnvelope{Schema: ResponseSchemaV1, RequestID: requestID, Result: reference}
 	}
 	// Reads neither contact Init nor acquire operation.own cancellation rights.
 	result, code := service.creator.results.read(reference)

@@ -27,6 +27,26 @@ func (client *Client) GetExecutionResult(ctx context.Context, request GetExecuti
 	return response, err
 }
 
+// AcknowledgeResult releases the local snapshot after the Control Plane has
+// confirmed its durable copy. The Execution ID remains reserved.
+func (client *Client) AcknowledgeResult(ctx context.Context, request AcknowledgeResultRequest) error {
+	ref := executionResultReference{SandboxID: request.SandboxID, ExecutionID: request.ExecutionID}
+	var response struct {
+		Result *executionResultReference `json:"result"`
+		Error  *ProtocolError            `json:"error"`
+	}
+	if err := client.exchange(ctx, request.RequestID, OperationAcknowledgeResult, ref, &response); err != nil {
+		return err
+	}
+	if response.Error != nil {
+		return fmt.Errorf("acknowledge Execution Result: %s", response.Error.Code)
+	}
+	if response.Result == nil || *response.Result != ref {
+		return fmt.Errorf("invalid Execution Result acknowledgement")
+	}
+	return nil
+}
+
 func (client *Client) DestroySandbox(ctx context.Context, request DestroySandboxRequest) (DestroySandboxResponse, error) {
 	var response DestroySandboxResponse
 	err := client.exchange(ctx, request.RequestID, OperationDestroySandbox, destroySandboxParameters{SandboxID: request.SandboxID}, &response)

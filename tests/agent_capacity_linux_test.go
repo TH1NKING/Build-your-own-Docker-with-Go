@@ -167,10 +167,79 @@ print(open("series").read())`, input)
 	}
 	close(release)
 	for _, r := range []observedRun{a, b} {
-		waitForState(t, lab.api, r.ID, "succeeded")
+		end := waitForState(t, lab.api, r.ID, "succeeded")
+		if end.ToolCalls != 7 || end.Attempts != 8 {
+			t.Fatalf("unexpected pressure Run: %+v", end)
+		}
 	}
 	if answer(t, c1) != "xxxxxxx\n" || answer(t, c2) != "yyyyyyy\n" {
 		t.Fatal("Workspace content changed across handoffs")
+	}
+	lab.cleaned(t)
+}
+
+// Fill the entire store with standalone snapshots. A managed Run must
+// keep its lease and retry admission only after an explicit pre-launch refusal.
+func TestWorkerExecutionAgentWaitsForResultSpace(t *testing.T) {
+	lab := agentWithSupervisor(t, sumScenario, []string{"--stdout-bytes=8388608", "--stderr-bytes=8388608"}, "--lease-duration=900ms")
+	ctx := t.Context()
+	created, err := lab.local.CreateSandbox(ctx, sandboxsupervisor.CreateSandboxRequest{RequestID: "create", SandboxID: "holder", ProfileIdentity: lab.identity})
+	if err != nil || created.Error != nil {
+		t.Fatalf("create: %+v %v", created.Error, err)
+	}
+	for i := range 8 {
+		id := fmt.Sprintf("held-%d", i)
+		res, err := lab.local.ExecutePython(ctx, sandboxsupervisor.ExecutePythonRequest{RequestID: id, SandboxID: "holder", ExecutionID: id, Source: "print(7)"})
+		if err != nil || res.Error != nil || res.Result == nil || res.Result.Stdout != "7\n" {
+			t.Fatalf("fill: %+v %v", res, err)
+		}
+	}
+	checkRejected := func(id string, code sandboxsupervisor.ErrorCode) {
+		t.Helper()
+		res, err := lab.local.ExecutePython(ctx, sandboxsupervisor.ExecutePythonRequest{RequestID: "check", SandboxID: "holder", ExecutionID: id, Source: "raise AssertionError()"})
+		if err != nil || res.Result != nil || res.Error == nil || res.Error.Code != code {
+			t.Fatalf("expected %s, got %+v %v", code, res, err)
+		}
+	}
+	checkRejected("overflow", sandboxsupervisor.ErrorCodeResultCapacity)
+	lab.startWorker()
+	c := createConversation(t, lab.api)
+	run := submitMessage(t, c, "[4,9,-6]")
+	waitForState(t, lab.api, run.ID, "executing")
+	// Wait for renewal while capacity is exhausted. A stopped Worker or
+	// a failed Run cannot satisfy this condition.
+	until := time.Now().Add(5 * time.Second)
+	var first time.Time
+	for {
+		entries, err := lab.worker.Outstanding(ctx)
+		if err != nil || len(entries) != 1 || entries[0].Lease.AgentRunID != run.ID || time.Now().After(until) {
+			t.Fatalf("lost reservation: %+v %v", entries, err)
+		}
+		if first.IsZero() {
+			first = entries[0].Lease.ExpiresAt
+		}
+		if entries[0].Lease.ExpiresAt.After(first.Add(350 * time.Millisecond)) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	for range 2 {
+		if err := lab.local.AcknowledgeResult(ctx, sandboxsupervisor.AcknowledgeResultRequest{RequestID: "ack", SandboxID: "holder", ExecutionID: "held-0"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkRejected("held-0", sandboxsupervisor.ErrorCodeExecutionExists)
+	original, err := lab.local.GetExecutionResult(ctx, sandboxsupervisor.GetExecutionResultRequest{RequestID: "read", SandboxID: "holder", ExecutionID: "held-1"})
+	if err != nil || original.Result == nil || original.Result.Stdout != "7\n" {
+		t.Fatalf("evicted unacknowledged result: %+v %v", original, err)
+	}
+	end := waitForState(t, lab.api, run.ID, "succeeded")
+	if end.ToolCalls != 2 || end.Attempts != 3 || answer(t, c) != "总和为 7" {
+		t.Fatalf("capacity retry: %+v", end)
+	}
+	destroyed, err := lab.local.DestroySandbox(ctx, sandboxsupervisor.DestroySandboxRequest{RequestID: "destroy", SandboxID: "holder"})
+	if err != nil || destroyed.Error != nil {
+		t.Fatalf("destroy: %+v %v", destroyed.Error, err)
 	}
 	lab.cleaned(t)
 }

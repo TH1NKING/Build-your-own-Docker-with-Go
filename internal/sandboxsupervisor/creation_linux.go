@@ -144,6 +144,7 @@ type createdSandbox struct {
 	cleanupErr     error           // guarded by creator.mu; retryable after done closes
 	cgroups        *sandboxCgroups // owned by creation, then guarded by execution
 	extractedBytes int64           // successful snapshots, guarded by execution
+	acknowledged   []string        // IDs only, guarded by execution until Sandbox destruction
 }
 
 func newSandboxCreator(ctx context.Context, config ServerConfig, root *os.Root) *sandboxCreator {
