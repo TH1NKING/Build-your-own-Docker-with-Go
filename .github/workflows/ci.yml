@@ -57,6 +57,9 @@ jobs:
       - name: Run repository checks
         run: make check
 
+      - name: Exercise the local ArtifactStore under the race detector
+        run: go test -race ./tests -run '^TestArtifactStore' -count=3
+
   profile-bundle:
     name: Profile Bundle
     runs-on: ubuntu-latest
