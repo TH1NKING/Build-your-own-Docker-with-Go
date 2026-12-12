@@ -88,20 +88,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          source_cache="$RUNNER_TEMP/profile-sources"
-          mkdir -p "$source_cache"
-
-          python_archive="$source_cache/cpython-3.14.7+20260825-x86_64-unknown-linux-musl-install_only_stripped.tar.gz"
-          curl --fail --location --retry 3 \
-            --output "$python_archive" \
-            'https://github.com/astral-sh/python-build-standalone/releases/download/20260825/cpython-3.14.7%2B20260825-x86_64-unknown-linux-musl-install_only_stripped.tar.gz'
-          echo "22374158b61f9415135614fb7ebdba498a84849921bb5ad025809e925d8bb428  $python_archive" | sha256sum --check --strict
-
-          musl_archive="$source_cache/alpine-minirootfs-3.22.5-x86_64.tar.gz"
-          curl --fail --location --retry 3 \
-            --output "$musl_archive" \
-            'https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/x86_64/alpine-minirootfs-3.22.5-x86_64.tar.gz'
-          echo "4b4daa9fe2fc696c4919c4412a4c3d3e770d8fb70292a004a2c72f5096175282  $musl_archive" | sha256sum --check --strict
+          python3 tests/prepare-profile-sources.py --cache "$RUNNER_TEMP/profile-sources"
+          python3 tests/prepare-profile-sources.py --cache "$RUNNER_TEMP/profile-sources" --check
 
       - name: Build Profile Bundle test commands
         shell: bash
@@ -128,12 +116,37 @@ jobs:
             -test.v \
             -test.run='^(TestProfileBundleInstall|TestPythonDataV1Production)'
 
-      - name: Verify T15 Sandbox security acceptance with no skipped tests
+      - name: Prepare the interview binaries and manifest
+        shell: bash
+        run: PROFILE_BUNDLE_SOURCE_CACHE="$RUNNER_TEMP/profile-sources" make demo-prepare
+
+      - name: Verify Runtime Lab, T15 Sandbox and T24 Worker with the prepared build
         shell: bash
         run: |
+          set -euo pipefail
           PROFILE_BUNDLE_SOURCE_CACHE="$RUNNER_TEMP/profile-sources" \
             SANDBOX_ACCEPTANCE_LOG_DIR="$RUNNER_TEMP/sandbox-acceptance" \
-            bash tests/run-sandbox-acceptance-linux.sh
+            WORKER_ACCEPTANCE_LOG_DIR="$RUNNER_TEMP/worker-acceptance" \
+            make demo-verify | tee "$RUNNER_TEMP/verify.log"
+          # Keep all three acceptance gates mandatory even if the wrapper changes.
+          grep -Fxq RUNTIME_LAB_MOUNT_ROLLBACK_OK "$RUNNER_TEMP/verify.log"
+          grep -Fxq RUNTIME_LAB_UNOWNED_RESOURCES_PRESERVED "$RUNNER_TEMP/verify.log"
+          grep -Fxq RUNTIME_LAB_CLEANUP_OK "$RUNNER_TEMP/verify.log"
+          grep -Fxq RUNTIME_LAB_DEMO_PASS "$RUNNER_TEMP/verify.log"
+          grep -Fxq 'T15 Sandbox kernel acceptance PASS (no skipped tests)' "$RUNNER_TEMP/verify.log"
+          grep -Fxq T24_WORKER_EXECUTION_PASS "$RUNNER_TEMP/verify.log"
+          grep -Fxq INTERVIEW_VERIFY_PASS "$RUNNER_TEMP/verify.log"
+
+      - name: Rehearse all interview scenarios without rebuilding
+        shell: bash
+        run: |
+          set -euo pipefail
+          PROFILE_BUNDLE_SOURCE_CACHE="$RUNNER_TEMP/profile-sources" \
+            make demo SCENARIO=all | tee "$RUNNER_TEMP/demo.log"
+          grep -Fxq RUNTIME_LAB_DEMO_PASS "$RUNNER_TEMP/demo.log"
+          grep -Fq 'Sandbox tests PASS (' "$RUNNER_TEMP/demo.log"
+          grep -Fq 'WORKER_DEMO_ALL_PASS (' "$RUNNER_TEMP/demo.log"
+          grep -Fxq 'INTERVIEW_DEMO_PASS selection=all' "$RUNNER_TEMP/demo.log"
 
       - name: Retain Sandbox acceptance logs
         if: always()
@@ -142,13 +155,6 @@ jobs:
           name: sandbox-security-acceptance
           path: ${{ runner.temp }}/sandbox-acceptance
           if-no-files-found: ignore
-
-      - name: Verify authenticated Worker through the real Sandbox Supervisor
-        shell: bash
-        run: |
-          PROFILE_BUNDLE_SOURCE_CACHE="$RUNNER_TEMP/profile-sources" \
-            WORKER_ACCEPTANCE_LOG_DIR="$RUNNER_TEMP/worker-acceptance" \
-            make test-worker-execution
 
       - name: Retain Worker acceptance logs
         if: always()

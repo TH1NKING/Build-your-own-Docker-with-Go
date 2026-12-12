@@ -23,11 +23,14 @@ import (
 
 func TestWorkerExecutionRecoversTheSameSandboxAfterHTTPSDisconnection(t *testing.T) {
 	for _, scenario := range []struct {
-		name      string
-		delay     time.Duration
-		blackhole bool
-	}{{"during_execution", 2 * time.Second, false}, {"pending_result", 100 * time.Millisecond, false}, {"pending_result_blackhole", 100 * time.Millisecond, true}} {
-		t.Run(scenario.name, func(t *testing.T) { verifyWorkerHTTPSRecovery(t, scenario.delay, scenario.blackhole) })
+		name          string
+		delay         time.Duration
+		blackhole     bool
+		pendingResult bool
+	}{{"during_execution", 2 * time.Second, false, false}, {"pending_result", 100 * time.Millisecond, false, true}, {"pending_result_blackhole", 100 * time.Millisecond, true, true}} {
+		t.Run(scenario.name, func(t *testing.T) {
+			verifyWorkerHTTPSRecovery(t, scenario.delay, scenario.blackhole, scenario.pendingResult)
+		})
 	}
 }
 
@@ -54,6 +57,7 @@ func TestWorkerExecutionHealthyHeartbeatsDoNotHideReportFailure(t *testing.T) {
 		t.Fatalf("healthy authority must not suspend reporting forever: claimed=%v err=%v", claimed, err)
 	}
 	assertNoResourceCgroups(t)
+	t.Log("DEMO recovery: healthy heartbeats did not hide repeated result-report failures; reporting budget expired and Sandbox resources were cleaned")
 }
 
 func TestWorkerExecutionCommittedResultAcknowledgementHasABoundedWait(t *testing.T) {
@@ -102,9 +106,10 @@ func TestWorkerExecutionCommittedResultAcknowledgementHasABoundedWait(t *testing
 		t.Fatalf("committed result kept cleaned capacity: %+v %v", capacity, err)
 	}
 	assertNoResourceCgroups(t)
+	t.Log("DEMO recovery: permanently lost result acknowledgement exhausted its bounded wait; original committed result survived and cleaned capacity was released")
 }
 
-func verifyWorkerHTTPSRecovery(t *testing.T, workloadDelay time.Duration, blackhole bool) {
+func verifyWorkerHTTPSRecovery(t *testing.T, workloadDelay time.Duration, blackhole, pendingResult bool) {
 	t.Helper()
 	fixture, identity := installedSandboxExecutionFixture(t)
 	t.Cleanup(startSandboxSupervisor(t, fixture,
@@ -121,11 +126,17 @@ func verifyWorkerHTTPSRecovery(t *testing.T, workloadDelay time.Duration, blackh
 		t.Fatal(err)
 	}
 	var disconnected atomic.Bool
+	var disconnectReport sync.Once
 	restored := make(chan struct{})
 	var restoreOnce sync.Once
 	restore := func() { disconnected.Store(false); restoreOnce.Do(func() { close(restored) }) }
 	handler := workerapi.NewHandler(queue)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Inject a result-pending outage at the real reporting boundary. A
+		// 100 ms polling race against Python completion is unreliable on VMs.
+		if pendingResult && r.URL.Path == "/worker/v1/complete" {
+			disconnectReport.Do(func() { disconnected.Store(true) })
+		}
 		if disconnected.Load() {
 			if !blackhole {
 				http.Error(w, "connection unavailable", http.StatusServiceUnavailable)
@@ -181,7 +192,9 @@ func verifyWorkerHTTPSRecovery(t *testing.T, workloadDelay time.Duration, blackh
 		}
 		if record.SandboxID != "" {
 			response, err := local.GetExecutionResult(ctx, sandboxsupervisor.GetExecutionResultRequest{RequestID: "observe-running", SandboxID: record.SandboxID, ExecutionID: "recover-execution"})
-			if err == nil && response.Error != nil && response.Error.Code == sandboxsupervisor.ErrorCodeResultNotReady {
+			running := err == nil && response.Error != nil && response.Error.Code == sandboxsupervisor.ErrorCodeResultNotReady
+			retained := err == nil && response.Error == nil && response.Result != nil && disconnected.Load()
+			if (!pendingResult && running) || (pendingResult && retained) {
 				original = record.SandboxID
 				break
 			}
@@ -195,12 +208,14 @@ func verifyWorkerHTTPSRecovery(t *testing.T, workloadDelay time.Duration, blackh
 		}
 	}
 	disconnected.Store(true)
+	t.Logf("DEMO recovery: injected HTTPS outage; original Sandbox=%s, result_pending=%v, unresponsive_requests=%v", original, pendingResult, blackhole)
 	for {
 		record, err := queue.Get(ctx, "recover-execution")
 		if err != nil {
 			t.Fatal(err)
 		}
 		if record.State == "recovering" {
+			t.Logf("DEMO recovery: missed heartbeat moved Execution to %s while the original Sandbox remained assigned", record.State)
 			break
 		}
 		if record.State == "worker_lost" {
@@ -234,12 +249,15 @@ func verifyWorkerHTTPSRecovery(t *testing.T, workloadDelay time.Duration, blackh
 		t.Fatalf("recovered Sandbox did not release capacity after cleanup: %+v %v", capacity, err)
 	}
 	assertNoResourceCgroups(t)
+	t.Logf("DEMO recovery: HTTPS restored; same Worker completed in original Sandbox=%s, state=%s, occupied=%d after cleanup", record.SandboxID, record.State, capacity.Occupied)
 }
 
 func TestWorkerExecutionRecoveryExpiryCleansUpWithoutReplayingWork(t *testing.T) {
 	fixture, identity := installedSandboxExecutionFixture(t)
 	t.Cleanup(startSandboxSupervisor(t, fixture, "--subuid-start", "200000", "--subgid-start", "300000", "--subid-count", "65536", "--cgroup-root", os.Getenv("SANDBOX_CGROUP_ROOT")))
-	queue, credentials := workerQueueFixture(t, 500*time.Millisecond, 500*time.Millisecond)
+	const lease = 500 * time.Millisecond
+	const window = 1500 * time.Millisecond
+	queue, credentials := workerQueueFixture(t, lease, window)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	issued, err := credentials.Provision(ctx, "expiry-worker", time.Now().Add(time.Hour))
@@ -251,9 +269,19 @@ func TestWorkerExecutionRecoveryExpiryCleansUpWithoutReplayingWork(t *testing.T)
 	}
 	var beats atomic.Int32
 	var restored atomic.Bool
+	firstMiss := make(chan struct{})
 	handler := workerapi.NewHandler(queue)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !restored.Load() && ((r.URL.Path == "/worker/v1/heartbeat" && beats.Add(1) > 1) || r.URL.Path == "/worker/v1/recover") {
+		if !restored.Load() && r.URL.Path == "/worker/v1/heartbeat" {
+			if n := beats.Add(1); n > 1 {
+				if n == 2 {
+					close(firstMiss)
+				}
+				http.Error(w, "heartbeat unavailable", 503)
+				return
+			}
+		}
+		if !restored.Load() && r.URL.Path == "/worker/v1/recover" {
 			http.Error(w, "heartbeat unavailable", 503)
 			return
 		}
@@ -269,18 +297,71 @@ func TestWorkerExecutionRecoveryExpiryCleansUpWithoutReplayingWork(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if claimed, err := node.RunOnce(ctx); !claimed || !errors.Is(err, worker.ErrWorkerLost) {
-		t.Fatalf("recovery expiry must stop the original Workload: claimed=%v err=%v", claimed, err)
+	// Release itself can mark an Execution worker_lost. Observe the original
+	// Sandbox while its lease has lapsed and before cleanup can mask early loss.
+	runCtx, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	var claimed bool
+	var runErr error
+	var elapsed time.Duration
+	started := time.Now()
+	go func() {
+		defer close(done)
+		claimed, runErr = node.RunOnce(runCtx)
+		elapsed = time.Since(started)
+	}()
+	defer func() { stop(); <-done }()
+	select {
+	case <-firstMiss:
+	case <-done:
+		t.Fatalf("Worker stopped before the first missed heartbeat: %v", runErr)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	original, err := queue.Get(ctx, "expiry-execution")
+	if err != nil || original.SandboxID == "" || original.RecoveryUntil == nil {
+		t.Fatalf("missing original Sandbox or recovery deadline: %+v %v", original, err)
+	}
+	select {
+	case <-done:
+		t.Fatalf("Worker stopped during the recovery window after %s: %v", elapsed, runErr)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	case <-time.After(lease + window/3):
+	}
+	during, err := queue.Get(ctx, "expiry-execution")
+	if err != nil || during.State != "recovering" || during.SandboxID != original.SandboxID || during.RecoveryUntil == nil || !during.RecoveryUntil.Equal(*original.RecoveryUntil) {
+		t.Fatalf("original recovery reservation changed: %+v %v", during, err)
+	}
+	local := sandboxsupervisor.NewClient(fixture.socketPath)
+	inspection, err := local.InspectSandbox(ctx, sandboxsupervisor.InspectSandboxRequest{RequestID: "inspect-before-expiry", SandboxID: original.SandboxID})
+	if err != nil || inspection.Error != nil || inspection.Result == nil || inspection.Result.SandboxID != original.SandboxID {
+		t.Fatalf("original Sandbox lost before recovery expiry: %+v %v", inspection, err)
+	}
+	if capacity, err := api.Capacity(ctx); err != nil || capacity.Occupied != 1 {
+		t.Fatalf("recovery released capacity early: %+v %v", capacity, err)
+	}
+	t.Logf("DEMO expiry: state=recovering, original Sandbox=%s live and capacity retained", original.SandboxID)
+	<-done
+	// RunOnce starts before the first successful heartbeat. Use this conservative
+	// monotonic lower bound instead of comparing database and host clocks.
+	if !claimed || !errors.Is(runErr, worker.ErrWorkerLost) || elapsed < lease+window {
+		t.Fatalf("expected loss only after %s: claimed=%v elapsed=%s err=%v", lease+window, claimed, elapsed, runErr)
 	}
 	record, err := queue.Get(ctx, "expiry-execution")
-	if err != nil || record.State != "worker_lost" || record.Result != nil {
+	if err != nil || record.State != "worker_lost" || record.Result != nil || record.SandboxID != original.SandboxID {
 		t.Fatalf("expired recovery accepted a result: %+v %v", record, err)
 	}
+	if capacity, err := api.Capacity(ctx); err != nil || capacity.Occupied != 0 {
+		t.Fatalf("expiry cleanup retained capacity: %+v %v", capacity, err)
+	}
 	assertNoResourceCgroups(t)
+	t.Logf("DEMO expiry: bounded recovery expired; state=%s, elapsed=%s, result absent, original Sandbox cgroups cleaned, occupied=0", record.State, elapsed.Round(time.Millisecond))
 	restored.Store(true)
 	if next, err := api.Claim(ctx, 0); err != nil || next != nil {
 		t.Fatalf("lost Execution was automatically replayed: %+v %v", next, err)
 	}
+	t.Log("DEMO expiry: HTTPS restored; claiming again returned no work, so the uncertain Execution was not replayed")
 	if err := queue.Enqueue(ctx, executionqueue.Execution{ExecutionID: "explicit-retry", AgentRunID: "explicit-new-run", Source: "print('explicit new run')"}); err != nil {
 		t.Fatal(err)
 	}
@@ -296,4 +377,5 @@ func TestWorkerExecutionRecoveryExpiryCleansUpWithoutReplayingWork(t *testing.T)
 		t.Fatalf("replacement run did not complete: %+v %v", result, err)
 	}
 	assertNoResourceCgroups(t)
+	t.Log("DEMO expiry: an explicit new Agent Run completed successfully after the lost Execution; no automatic retry was created")
 }
