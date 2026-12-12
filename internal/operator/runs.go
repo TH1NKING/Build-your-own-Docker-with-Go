@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type Run struct {
@@ -66,28 +65,40 @@ func (r Run) emit(ctx context.Context, tx pgx.Tx, e event) error {
 }
 
 func (s *Server) admit(w http.ResponseWriter, req *http.Request, content string) {
-	ctx := req.Context()
+	ctx, cid := req.Context(), req.PathValue("id")
 	var run Run
+	busy := errors.New("conversation already has an active Run")
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		// Serialize admission before allocating a Message ID. A previous
+		// answer must commit before the next input can enter the history.
+		var title string
+		if err := tx.QueryRow(ctx, `SELECT title FROM control_plane.conversations WHERE id=$1 FOR NO KEY UPDATE`, cid).Scan(&title); err != nil {
+			return err
+		}
 		var id int64
 		err := tx.QueryRow(ctx, `INSERT INTO control_plane.messages(conversation_id,role,content)
-            SELECT id,'user',$2 FROM control_plane.conversations WHERE id=$1 RETURNING id`, req.PathValue("id"), content).Scan(&id)
+            SELECT $1,'user',$2 WHERE NOT EXISTS (
+                SELECT 1 FROM control_plane.agent_runs WHERE conversation_id=$1 AND finished_at IS NULL)
+            RETURNING id`, cid, content).Scan(&id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return busy
+		}
 		if err != nil {
 			return err
 		}
-		if _, err = tx.Exec(ctx, `UPDATE control_plane.conversations SET title=left(btrim($2),42)
-             WHERE id=$1 AND title=''`, req.PathValue("id"), content); err != nil {
-			return err
+		if title == "" {
+			if _, err := tx.Exec(ctx, `UPDATE control_plane.conversations SET title=left(btrim($2),42) WHERE id=$1`, cid, content); err != nil {
+				return err
+			}
 		}
 		run, err = readRun(tx.QueryRow(ctx, `INSERT INTO control_plane.agent_runs(conversation_id,input_id,budget_ns)
-            VALUES($1,$2,$3) RETURNING `+runColumns, req.PathValue("id"), id, s.budget.Nanoseconds()))
+            VALUES($1,$2,$3) RETURNING `+runColumns, cid, id, s.budget.Nanoseconds()))
 		if err != nil {
 			return err
 		}
 		return run.emit(ctx, tx, event{Type: "submitted"})
 	})
-	var conflict *pgconn.PgError
-	if errors.As(err, &conflict) && conflict.ConstraintName == "one_active_run" {
+	if errors.Is(err, busy) {
 		fail(w, 409, "conversation_busy")
 		return
 	}

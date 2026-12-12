@@ -149,10 +149,14 @@ func (node *Node) RunOnce(ctx context.Context) (claimed bool, returnedErr error)
 	// A claimed slot remains occupied until local cleanup AND its durable
 	// acknowledgement succeed. A completed result alone never frees capacity.
 	defer func() {
-		// Cancellation is a normal Run outcome. A conflict during initial
-		// binding can race the cancel transaction, before heartbeats start.
-		if lease.RunScoped && (errors.Is(returnedErr, ErrWorkerLost) || cancelled(returnedErr) || isLeaseConflict(returnedErr) && cancelled(node.config.API.Validate(ctx, *lease))) {
-			returnedErr = nil
+		// Expiry and cancellation end this Run, not unrelated Worker slots.
+		// Initial binding may race cancellation before heartbeats start.
+		if lease.RunScoped && returnedErr != nil {
+			if errors.Is(returnedErr, ErrWorkerLost) || cancelled(returnedErr) {
+				returnedErr = nil
+			} else if isLeaseConflict(returnedErr) && cancelled(node.config.API.Validate(ctx, *lease)) {
+				returnedErr = nil
+			}
 		}
 		cleanupErr := node.cleanup(*lease, sandboxID)
 		if cleanupErr != nil {

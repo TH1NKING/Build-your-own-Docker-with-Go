@@ -159,4 +159,5 @@ func TestOperatorConversationsSurviveRestart(t *testing.T) {
 		t.Errorf("empty history: %#v", history)
 	}
 	operatorRequest(t, "GET", api+"/conversations/unknown/messages", "", 404, nil)
+	operatorRequest(t, "POST", api+"/conversations/unknown/messages", `{"content":"unknown"}`, 404, nil)
 }

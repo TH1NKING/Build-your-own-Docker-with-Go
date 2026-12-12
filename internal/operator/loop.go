@@ -23,9 +23,14 @@ func (s *Server) Run(ctx context.Context) {
 	defer calls.Wait()
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
+	reportedFailure := false
 	for ctx.Err() == nil {
 		r, err := s.advance(ctx)
-		if err == nil && r.ID != "" {
+		if err == nil {
+			reportedFailure = false
+			if r.ID == "" {
+				continue
+			} // drain ready queue transitions before sleeping
 			calls.Go(func() {
 				if err := s.decide(ctx, r); err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
 					log.Print("Agent Run decision was interrupted by a database error")
@@ -33,7 +38,8 @@ func (s *Server) Run(ctx context.Context) {
 			})
 			continue
 		}
-		if err != nil && ctx.Err() == nil {
+		if !errors.Is(err, pgx.ErrNoRows) && !reportedFailure && ctx.Err() == nil {
+			reportedFailure = true
 			log.Print("Cannot advance Agent Runs. Check the Control Plane database.")
 		}
 		select {
@@ -54,9 +60,6 @@ func (s *Server) advance(ctx context.Context) (Run, error) {
                 AND (e.progress='worker_lost' OR (agent_runs.state IN ('waiting','executing','recovering')
                      AND e.progress<>agent_runs.state))))
             ORDER BY next_attempt_at,input_id LIMIT 1 FOR UPDATE SKIP LOCKED`))
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil
-		}
 		if err != nil {
 			return err
 		}

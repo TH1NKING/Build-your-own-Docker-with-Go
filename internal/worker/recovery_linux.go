@@ -216,8 +216,8 @@ func (node *Node) waitForAuthority(ctx context.Context, lease workerapi.Lease) e
 func heartbeatDelay(authority workerapi.Authority, runScoped bool) time.Duration {
 	limit := 10 * time.Second
 	if runScoped {
-		limit = 250 * time.Millisecond
-	} // bound Operator cancellation latency
+		limit = 250 * time.Millisecond // bound Operator cancellation latency
+	}
 	return max(time.Millisecond, min(limit, authority.Lease.ExpiresAt.Sub(authority.ServerTime)/3))
 }
 
@@ -235,6 +235,9 @@ func (monitor *leaseMonitor) stop() error {
 	monitor.stopHeartbeat()
 	err := <-monitor.done
 	monitor.watchdog.Stop()
+	if err == nil && errors.Is(context.Cause(monitor.ctx), ErrWorkerLost) {
+		err = ErrWorkerLost
+	}
 	monitor.cancel(nil)
 	return err
 }

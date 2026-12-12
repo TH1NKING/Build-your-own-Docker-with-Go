@@ -112,8 +112,12 @@ func leaseFor(raw []byte) (Lease, error) {
 // FinishRunTx closes queued and active work in the terminal Run transaction.
 // An owned reservation remains occupied until the Worker confirms cleanup.
 func FinishRunTx(ctx context.Context, tx pgx.Tx, runID string) error {
-	_, err := tx.Exec(ctx, `UPDATE control_plane.executions SET
-        state=CASE WHEN result IS NULL THEN 'cancelled' ELSE 'completed' END
-        WHERE agent_run_id=$1 AND state IN ('queued','leased','recovering')`, runID)
+	// Lock parent before child, in the same order as Next.
+	_, err := tx.Exec(ctx, `WITH active AS (
+        SELECT id FROM control_plane.executions
+        WHERE agent_run_id=$1 AND state IN ('queued','leased','recovering')
+        ORDER BY queued_order FOR UPDATE)
+        UPDATE control_plane.executions e SET state=CASE WHEN result IS NULL THEN 'cancelled' ELSE 'completed' END
+        FROM active WHERE e.id=active.id`, runID)
 	return err
 }
