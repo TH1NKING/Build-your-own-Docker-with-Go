@@ -10,6 +10,13 @@ const actions = {
   tool_call: "调用 execute_python", waiting: "等待可用的 Worker", executing: "执行 Python",
   recovering: "等待原 Worker 恢复连接", result: "收到执行结果"
 };
+const reasons = {
+  execution_time_limit: "累计执行时间已用完",
+  tool_call_limit: "已达到 8 次工具调用上限", worker_lost: "原 Worker 未能恢复",
+  model_protocol: "模型响应格式错误", model_attempt_limit: "模型请求次数已用完",
+  model_rejected: "模型服务拒绝了请求", invalid_tool_call: "工具参数无效",
+  attachments_unavailable: "当前版本暂不支持附件"
+};
 let current = "", active, revision = 0;
 const streams = new Set();
 
@@ -43,7 +50,7 @@ function status(state) {
 function clock(at) { return new Date(at).toLocaleTimeString("zh-CN", {hour12: false}); }
 function bottom() { thread.scrollTop = thread.scrollHeight; }
 
-function showProgress(run, live, expand) {
+function showProgress(run, live) {
   const box = add(thread, "details");
   const summary = add(box, "summary");
   const log = add(box, "ol");
@@ -51,7 +58,9 @@ function showProgress(run, live, expand) {
   const key = "events-" + run.id;
   let cursor = "0";
   function update(state, reason) {
-    summary.textContent = (labels[state] || state) + (reason ? " · " + reason : "") + " · 执行记录";
+    const note = reason && state !== "cancelled" ? " · " + (reasons[reason] || reason) : "";
+    const stats = run.tool_calls ? " · " + run.tool_calls + " 次调用 · " + (run.execution_ns / 1e6).toFixed(0) + " ms" : "";
+    summary.textContent = (labels[state] || state) + note + stats + " · 执行记录";
     if (live) status(state);
   }
   function display(e) {
@@ -62,7 +71,16 @@ function showProgress(run, live, expand) {
     preview.textContent = "";
     const what = e.type === "finished" ? labels[e.state] : actions[e.type];
     const row = add(log, "li", clock(e.at) + "  " + (what || e.type));
-    if (e.text) add(row, "pre", e.text);
+    if (e.type === "result") {
+      const result = JSON.parse(e.text);
+      const ms = (result.resource_usage.wall_ns / 1e6).toFixed(1);
+      add(row, "small", " · " + result.terminal_reason + " · 退出码 " + result.exit_code + " · " + ms + " ms");
+      if (result.stdout) add(row, "pre", result.stdout.trimEnd(), "stdout");
+      if (result.stderr) add(row, "pre", result.stderr.trimEnd(), "stderr");
+      if (result.truncated) add(row, "small", "仅显示部分输出");
+      if (result.output_error) add(row, "small", "输出文件错误 · " + result.output_error);
+      for (const file of result.outputs || []) add(row, "div", file.path + " · " + file.size + " B");
+    } else if (e.text) add(row, "pre", e.text);
     if (live) update(e.state, e.reason);
   }
   update(run.state, run.reason);
@@ -90,7 +108,7 @@ function showProgress(run, live, expand) {
         streams.delete(stream);
         if (live) {
           try { sessionStorage.removeItem(key); } catch {}
-          refresh(run.id);
+          refresh();
         }
         return;
       }
@@ -109,10 +127,10 @@ function showProgress(run, live, expand) {
   }
   if (live) watch();
   else box.addEventListener("toggle", watch, {once: true});
-  box.open = live || expand;
+  box.open = live;
 }
 
-async function refresh(expand) {
+async function refresh() {
   const token = ++revision;
   for (const stream of streams) stream.close();
   streams.clear();
@@ -151,7 +169,7 @@ async function refresh(expand) {
       add(meta, "small", clock(m.created_at));
       add(article, "div", m.content, "content");
       const run = byInput.get(m.id);
-      if (run) showProgress(run, run === active, run.id === expand);
+      if (run) showProgress(run, run === active);
     }
     bottom();
   } catch (error) {
@@ -166,7 +184,7 @@ $("#cancel").onclick = async () => {
   $("#cancel").disabled = true;
   try {
     await api("/runs/" + id + "/cancel", {});
-    if (active?.id === id) await refresh(id);
+    if (active?.id === id) await refresh();
   } catch (error) { notice(error); }
   finally { $("#cancel").disabled = false; }
 };
@@ -184,11 +202,11 @@ form.onsubmit = async event => {
   $("#send").disabled = true;
   try {
     const id = current || (await api("/conversations", {title: content.trim().slice(0, 42)})).id;
-    const run = await api("/conversations/" + id + "/messages", {content});
+    await api("/conversations/" + id + "/messages", {content});
     if (revision !== token) return;
     input.value = "";
     history.replaceState(null, "", "#" + id);
-    await refresh(run.id);
+    await refresh();
   } catch (error) {
     if (token === revision) {
       await refresh();

@@ -48,6 +48,8 @@ li { padding: 4px 0; overflow-wrap: anywhere }
 li::marker { color: #75978e }
 pre { background: #183332; color: #e3f5ee; font: 13px/1.6 ui-monospace, monospace; border-radius: 9px; padding: 12px 14px; overflow: auto; max-height: 270px; margin: 5px 0 }
 footer { width: min(790px, 100% - 40px); margin: 0 auto 24px }
+pre.stdout, pre.stderr { white-space: pre-wrap; padding: 8px 12px; background: #edf5ef; color: #174c41 }
+pre.stderr { color: #842b1b; background: #fff2ed }
 #notice { margin: 0 0 8px; color: #9f352b; font-size: 13px }
 form { border: 1px solid #bbcfc9; box-shadow: 0 4px 18px #193f3310; border-radius: 16px; padding: 14px 16px }
 form:focus-within { border-color: #518e7d }

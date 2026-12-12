@@ -12,19 +12,19 @@ if [[ $# == 1 && ( "$1" == --agent-demo || "$1" == --agent-browser ) ]]; then
   test_selector='^TestAgentConsoleDemo$'
   required_tests=(TestAgentConsoleDemo)
 else
-if [[ $# != 0 ]]; then
-  if [[ $# != 2 || "$1" != --demo ]]; then
-    echo "Usage: $0 [--demo normal|capacity|recovery|expiry|all]" >&2
-    exit 2
+  if [[ $# != 0 ]]; then
+    if [[ $# != 2 || "$1" != --demo ]]; then
+      echo "Usage: $0 [--demo normal|capacity|recovery|expiry|all | --agent-demo | --agent-browser]" >&2
+      exit 2
+    fi
+    case "$2" in
+      normal|capacity|recovery|expiry|all) suite="$2" ;;
+      *) echo "Unknown Worker demo: $2" >&2; exit 2 ;;
+    esac
   fi
-  case "$2" in
-    normal|capacity|recovery|expiry|all) suite="$2" ;;
-    *) echo "Unknown Worker demo: $2" >&2; exit 2 ;;
-  esac
-fi
-test_selector="$(worker_demo_selector "$suite")"
-required_inventory="$(worker_demo_required_tests "$suite")"
-mapfile -t required_tests <<< "$required_inventory"
+  test_selector="$(worker_demo_selector "$suite")"
+  required_inventory="$(worker_demo_required_tests "$suite")"
+  mapfile -t required_tests <<< "$required_inventory"
 fi
 [[ -n "${AGENT_TEST_DATABASE_URL:-}" ]] || {
   echo 'AGENT_TEST_DATABASE_URL must point to a dedicated test PostgreSQL instance' >&2
@@ -87,9 +87,11 @@ if [[ "$suite" == agent-browser ]]; then
   [[ "$EUID" != 0 ]] || { echo 'Launch browser acceptance as an unprivileged operator with sudo access.' >&2; exit 1; }
   command -v chromedriver >/dev/null || { echo 'ChromeDriver is required' >&2; exit 1; }
   driver_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
-  chromedriver --port="$driver_port" > "$log_dir/chromedriver.log" 2>&1 &
+  env -u AGENT_TEST_DATABASE_URL -u AGENT_MODEL_CREDENTIAL chromedriver --port="$driver_port" > "$log_dir/chromedriver.log" 2>&1 &
   driver_pid=$!
-  trap 'kill "$driver_pid" 2>/dev/null || true; wait "$driver_pid" || true' EXIT
+  trap 'status=$?; if ((status)); then cat "$log_dir/chromedriver.log"; fi; kill "$driver_pid" 2>/dev/null || true; wait "$driver_pid" || true' EXIT
+  curl --noproxy '*' --retry 8 --retry-connrefused --retry-delay 1 --max-time 3 -fsS "http://127.0.0.1:$driver_port/status"
+  kill -0 "$driver_pid"
 fi
 {
   cat -- "$repository_root/tests/sandbox-cgroup-fixture.sh"
