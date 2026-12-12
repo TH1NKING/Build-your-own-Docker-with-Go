@@ -8,8 +8,12 @@ import (
 	"io"
 )
 
-var ErrIntegrity = errors.New("artifact size or SHA-256 mismatch")
-var ErrConflict = errors.New("artifact key already has different content")
+var (
+	// ErrIntegrity indicates that either the source or a stored record failed verification.
+	ErrIntegrity = errors.New("artifact integrity check failed")
+	// ErrConflict means a different, valid object already owns the key.
+	ErrConflict = errors.New("artifact key already has different content")
+)
 
 type Namespace string
 
@@ -31,9 +35,18 @@ type Metadata struct {
 	SHA256 string // lowercase hexadecimal
 }
 
+// Store is safe for concurrent use. IDs use 1–64 lowercase ASCII letters,
+// digits, underscores or hyphens, starting with a letter or digit.
+// Use errors.Is for fs.ErrInvalid, fs.ErrNotExist and the errors above.
 type Store interface {
+	// Put verifies the complete input, including retries. It never replaces
+	// an existing object. The caller retains ownership of src.
 	Put(ctx context.Context, key Key, want Metadata, src io.Reader) error
+	// Open verifies the object before returning a reader. The caller must
+	// close the reader and keep ctx alive until done reading.
 	Open(ctx context.Context, key Key) (io.ReadCloser, Metadata, error)
+	// Stat returns verified metadata. It can require reading the whole object.
 	Stat(ctx context.Context, key Key) (Metadata, error)
+	// Delete succeeds if the object is already absent.
 	Delete(ctx context.Context, key Key) error
 }

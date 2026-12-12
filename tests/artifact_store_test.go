@@ -1,13 +1,18 @@
 package workspace_test
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"math"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/artifactstore"
 )
@@ -43,11 +48,56 @@ func artifactStoreContract(t *testing.T, create func(*testing.T) artifactstore.S
 	// Standard SHA-256 test vector.
 	abc := artifactstore.Metadata{Size: 3, SHA256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}
 	empty := artifactstore.Metadata{Size: 0, SHA256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
+	t.Run("competing_puts", func(t *testing.T) {
+		s := create(t)
+		const writers = 12
+		start := make(chan struct{})
+		outcomes := make([]error, writers)
+		var wg sync.WaitGroup
+		for i := range writers {
+			wg.Go(func() {
+				<-start
+				if i%2 == 0 {
+					outcomes[i] = s.Put(t.Context(), key, abc, strings.NewReader("abc"))
+				} else {
+					outcomes[i] = s.Put(t.Context(), key, empty, strings.NewReader(""))
+				}
+			})
+		}
+		close(start)
+		wg.Wait()
+		got, err := s.Stat(t.Context(), key)
+		if err != nil || (got != abc && got != empty) {
+			t.Fatalf("neither submitted object won: %+v, %v", got, err)
+		}
+		for i, err := range outcomes {
+			won := (i%2 == 0) == (got == abc)
+			if (won && err != nil) || (!won && !errors.Is(err, artifactstore.ErrConflict)) {
+				t.Errorf("writer %d: %v, winning content=%t", i, err, won)
+			}
+		}
+		if got == abc {
+			assertArtifact(t, s, key, abc, "abc")
+		} else {
+			assertArtifact(t, s, key, empty, "")
+		}
+	})
+	t.Run("binary_across_chunks", func(t *testing.T) {
+		data := bytes.Repeat([]byte{0, 255, 128, 42, 10}, 30001)
+		meta := artifactstore.Metadata{Size: int64(len(data)), SHA256: fmt.Sprintf("%x", sha256.Sum256(data))}
+		s := create(t)
+		if err := s.Put(t.Context(), key, meta, bytes.NewReader(data)); err != nil {
+			t.Fatal(err)
+		}
+		assertArtifact(t, s, key, meta, string(data))
+	})
 	t.Run("stream_failure_after_declared_bytes", func(t *testing.T) {
 		s := create(t)
 		failure := errors.New("source disconnected")
 		// All advertised bytes arrived. The source has not confirmed EOF.
 		src, w := io.Pipe()
+		timeout := time.AfterFunc(10*time.Second, func() { w.CloseWithError(context.DeadlineExceeded) })
+		defer timeout.Stop()
 		defer src.Close()
 		defer w.Close()
 		done := make(chan error, 1)
@@ -259,7 +309,7 @@ func assertArtifact(t *testing.T, s artifactstore.Store, key artifactstore.Key, 
 	defer reader.Close()
 	got, err := io.ReadAll(reader)
 	if err != nil || string(got) != body || meta != want {
-		t.Fatalf("read %q, metadata %+v, error %v", got, meta, err)
+		t.Fatalf("read %d bytes, metadata %+v, error %v", len(got), meta, err)
 	}
 }
 

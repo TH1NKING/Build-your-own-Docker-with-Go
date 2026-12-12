@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"math"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -20,8 +21,23 @@ type Local struct{ root *os.Root }
 
 // OpenLocal opens an existing, private directory owned by the Control Plane.
 func OpenLocal(dir string) (*Local, error) {
+	if dir == "" {
+		return nil, fs.ErrInvalid
+	}
+	dir = filepath.Clean(dir)
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fs.ErrInvalid
+	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
+		return nil, err
+	}
+	if err := recoverStaging(root); err != nil {
+		root.Close()
 		return nil, err
 	}
 	return &Local{root: root}, nil
@@ -42,11 +58,34 @@ func (s *Local) Delete(ctx context.Context, key Key) error {
 	if err != nil {
 		return err
 	}
-	err = s.root.Remove(name)
+	err = s.checkRegular(name)
+	if err == nil {
+		err = s.root.Remove(name)
+	}
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	dir, err := s.root.Open(".")
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return syncDirectory(dir)
+}
+
+// Never follow a local object alias or unlink a substituted directory.
+func (s *Local) checkRegular(name string) error {
+	info, err := s.root.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return ErrIntegrity
+	}
+	return nil
 }
 
 var identifier = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
@@ -61,10 +100,12 @@ func (k Key) name(ctx context.Context) (string, error) {
 	return string(k.Namespace) + "." + k.ScopeID + "." + k.ID, nil
 }
 
-// Size, raw SHA-256 and payload share one file and one publication point.
+// Bind the record to its key so a different object's otherwise valid file
+// cannot be substituted. Both digests and the payload publish together.
 type header struct {
-	Size   int64
-	Digest [sha256.Size]byte
+	KeyHash [sha256.Size]byte
+	Size    int64
+	Digest  [sha256.Size]byte
 }
 
 type contextReader struct {
@@ -91,12 +132,12 @@ func (h header) verify(ctx context.Context, src io.Reader, dst io.Writer) error 
 	return nil
 }
 
-func (s *Local) Put(ctx context.Context, key Key, want Metadata, src io.Reader) error {
+func (s *Local) Put(ctx context.Context, key Key, want Metadata, src io.Reader) (err error) {
 	name, err := key.name(ctx)
 	if err != nil {
 		return err
 	}
-	h := header{Size: want.Size}
+	h := header{KeyHash: sha256.Sum256([]byte(name)), Size: want.Size}
 	if src == nil || want.Size < 0 || want.Size > math.MaxInt64-int64(binary.Size(h)) ||
 		len(want.SHA256) != sha256.Size*2 || strings.ToLower(want.SHA256) != want.SHA256 {
 		return fs.ErrInvalid
@@ -104,25 +145,48 @@ func (s *Local) Put(ctx context.Context, key Key, want Metadata, src io.Reader) 
 	if _, err := hex.Decode(h.Digest[:], []byte(want.SHA256)); err != nil {
 		return fs.ErrInvalid
 	}
-	tmp := ".put-" + rand.Text()
+	dir, err := s.root.Open(".")
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	if err := holdUpload(dir); err != nil {
+		return err
+	}
+	tmp := ".artifact-put-" + rand.Text()
 	f, err := s.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
-	defer s.root.Remove(tmp)
-	defer f.Close()
+	// Unlink only our own staging entry. If publication succeeded, sync
+	// both directory changes before reporting success to the caller.
+	defer func() {
+		removeErr := s.root.Remove(tmp)
+		if err == nil {
+			err = syncDirectory(dir)
+		}
+		if removeErr != nil {
+			err = errors.Join(err, removeErr)
+		}
+	}()
+	if err := h.write(ctx, f, src); err != nil {
+		return err
+	}
+	return s.publish(ctx, tmp, name, key, want)
+}
+
+func (h header) write(ctx context.Context, f *os.File, src io.Reader) (err error) {
+	defer func() { err = errors.Join(err, f.Close()) }()
 	if err := binary.Write(f, binary.BigEndian, h); err != nil {
 		return err
 	}
 	if err := h.verify(ctx, src, f); err != nil {
 		return err
 	}
-	if err := f.Sync(); err != nil {
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
+	return f.Sync()
+}
+
+func (s *Local) publish(ctx context.Context, tmp, name string, key Key, want Metadata) error {
 	// Link publishes without replacing a racing writer. Another handle
 	// may delete the winner before we can compare its verified contents.
 	for {
@@ -151,11 +215,14 @@ func (s *Local) Open(ctx context.Context, key Key) (io.ReadCloser, Metadata, err
 	if err != nil {
 		return nil, Metadata{}, err
 	}
+	if err := s.checkRegular(name); err != nil {
+		return nil, Metadata{}, err
+	}
 	f, err := s.root.Open(name)
 	if err != nil {
 		return nil, Metadata{}, err
 	}
-	h, err := verifyFile(ctx, f)
+	h, err := verifyFile(ctx, f, name)
 	if err != nil {
 		f.Close()
 		return nil, Metadata{}, err
@@ -169,7 +236,7 @@ func (s *Local) Open(ctx context.Context, key Key) (io.ReadCloser, Metadata, err
 
 // Verify before handing out a reader, using the same open descriptor for
 // the subsequent read even if the key is deleted or published again.
-func verifyFile(ctx context.Context, f *os.File) (header, error) {
+func verifyFile(ctx context.Context, f *os.File, name string) (header, error) {
 	var h header
 	info, err := f.Stat()
 	if err != nil {
@@ -182,7 +249,7 @@ func verifyFile(ctx context.Context, f *os.File) (header, error) {
 	if err := binary.Read(f, binary.BigEndian, &h); err != nil {
 		return h, err
 	}
-	if h.Size != info.Size()-size {
+	if h.Size != info.Size()-size || h.KeyHash != sha256.Sum256([]byte(name)) {
 		return h, ErrIntegrity
 	}
 	return h, h.verify(ctx, f, io.Discard)
