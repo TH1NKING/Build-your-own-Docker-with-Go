@@ -213,18 +213,26 @@ func TestOperatorIndependentHeartbeatDuringStepUpdate(t *testing.T) {
 }
 
 func TestOperatorRenewAfterLockWait(t *testing.T) {
-	for _, mode := range []string{"heartbeat", "recover", "heartbeat-in-window"} {
+	for _, mode := range []string{"heartbeat", "recover", "heartbeat-in-window", "heartbeat-write", "recover-write"} {
 		t.Run(mode, func(t *testing.T) {
 			p := reviewServer(t, modelsim.Handler(func(modelsim.Request) modelsim.Reply { return reviewCall() }))
 			_, l := p.claim(t)
 			waitForState(t, p.api, l.AgentRunID, "executing")
 			p.stopLoop()
-			if mode == "recover" {
+			recovering := strings.HasPrefix(mode, "recover")
+			if recovering {
 				p.waitReservation(t, "recovering")
 			}
-			tx := p.block(t, "SELECT id FROM control_plane.executions WHERE id=$1 FOR UPDATE", l.ExecutionID)
+			var tx pgx.Tx
+			if strings.HasSuffix(mode, "-write") {
+				// A SHARE table lock admits SELECT FOR UPDATE but holds
+				// the following UPDATE until the original grant expires.
+				tx = p.block(t, "LOCK TABLE control_plane.executions IN SHARE MODE")
+			} else {
+				tx = p.block(t, "SELECT id FROM control_plane.executions WHERE id=$1 FOR UPDATE", l.ExecutionID)
+			}
 			renew := p.worker.Heartbeat
-			if mode == "recover" {
+			if recovering {
 				renew = p.worker.Recover
 			}
 			result := make(chan error, 1)
@@ -234,7 +242,7 @@ func TestOperatorRenewAfterLockWait(t *testing.T) {
 			if err := tx.QueryRow(t.Context(), "SELECT effective_state FROM control_plane.execution_status WHERE id=$1", l.ExecutionID).Scan(&before); err != nil {
 				t.Fatal(err)
 			}
-			if before != "leased" && !(mode == "recover" && before == "recovering") {
+			if before != "leased" && !(recovering && before == "recovering") {
 				t.Fatalf("request arrived late: %s", before)
 			}
 			want := "worker_lost"

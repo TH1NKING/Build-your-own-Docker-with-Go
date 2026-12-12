@@ -132,34 +132,45 @@ func (s *Store) renew(ctx context.Context, token, id string, generation int64, s
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Authority{}, ErrLease
 	}
-	if err != nil || tx.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&authority.ServerTime) != nil {
+	if err != nil {
 		return Authority{}, databaseError(ctx)
 	}
-	now := authority.ServerTime
-	if !worker.ExpiresAt.After(now) {
-		return Authority{}, workercredential.ErrUnauthenticated
-	}
 	switch authority.State {
-	case "completed":
+	case "completed", "cancelled":
 		// A report or handoff may have lost its reply. The old owner can
 		// observe completion even after a transfer, never extend it.
-		return authority, nil
-	case "cancelled":
-		return Authority{}, ErrCancelled
+		err = tx.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&authority.ServerTime)
 	case "leased", "recovering":
-		if !authority.RecoveryUntil.After(now) || !recovering && (authority.State != "leased" || !authority.Lease.ExpiresAt.After(now)) {
+		if !recovering && authority.State != "leased" {
 			return Authority{}, ErrLease
 		}
+		// A table lock can still delay UPDATE after SELECT FOR UPDATE.
+		// Sample the clock in the write, against the original deadlines.
+		err = tx.QueryRow(ctx, `UPDATE control_plane.executions SET state='leased',
+            lease_expires_at=t.at+$2::bigint*interval '1 millisecond',
+            recovery_until=t.at+$3::bigint*interval '1 millisecond'
+            FROM (SELECT clock_timestamp() AS at) t
+            WHERE id=$1 AND recovery_until>t.at AND ($4 OR lease_expires_at>t.at)
+            RETURNING t.at,lease_expires_at,recovery_until`, id, s.leaseDuration.Milliseconds(),
+			(s.leaseDuration+s.recoveryWindow).Milliseconds(), recovering).Scan(
+			&authority.ServerTime, &authority.Lease.ExpiresAt, &authority.RecoveryUntil)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Authority{}, ErrLease
+		}
+		authority.State = "leased"
 	default:
 		return Authority{}, ErrLease
 	}
-	authority.State = "leased"
-	authority.Lease.ExpiresAt = now.Add(s.leaseDuration)
-	authority.RecoveryUntil = authority.Lease.ExpiresAt.Add(s.recoveryWindow)
-	_, err = tx.Exec(ctx, `UPDATE control_plane.executions SET state='leased',
-	    lease_expires_at=$2,recovery_until=$3 WHERE id=$1`,
-		id, authority.Lease.ExpiresAt, authority.RecoveryUntil)
-	if err != nil || tx.Commit(ctx) != nil {
+	if err != nil {
+		return Authority{}, databaseError(ctx)
+	}
+	if !worker.ExpiresAt.After(authority.ServerTime) {
+		return Authority{}, workercredential.ErrUnauthenticated
+	}
+	if authority.State == "cancelled" {
+		return Authority{}, ErrCancelled
+	}
+	if tx.Commit(ctx) != nil {
 		return Authority{}, databaseError(ctx)
 	}
 	return authority, nil
