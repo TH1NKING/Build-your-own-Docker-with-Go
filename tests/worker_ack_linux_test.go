@@ -152,7 +152,7 @@ func interceptSupervisor(t *testing.T, upstream string, send func(net.Conn, stri
 // A healthy empty response resets the failure interval. A lost handoff
 // response must resolve to the same child or release that child's slot.
 func TestWorkerExecutionContinuationOutage(t *testing.T) {
-	for _, mode := range []string{"outage", "stall", "wait-and-retry", "reconnect", "lost-transfer", "cancel-after-transfer", "unreachable-after-transfer"} {
+	for _, mode := range []string{"outage", "stall", "wait-and-retry", "separate-outages", "reconnect", "lost-transfer", "cancel-after-transfer", "unreachable-after-transfer"} {
 		t.Run(mode, func(t *testing.T) {
 			fixture, identity := installedSandboxExecutionFixture(t)
 			t.Cleanup(startSandboxSupervisor(t, fixture, "--subuid-start", "200000", "--subgid-start", "300000", "--subid-count", "65536", "--cgroup-root", os.Getenv("SANDBOX_CGROUP_ROOT")))
@@ -163,10 +163,17 @@ func TestWorkerExecutionContinuationOutage(t *testing.T) {
 			var offlineUntil atomic.Int64
 			var lost, inventoryInterrupted atomic.Bool
 			operator := make(chan *reviewPlane, 1)
+			ready := make(chan struct{})
 			provider := modelsim.Handler(func(req modelsim.Request) modelsim.Reply {
 				reply := sumScenario(req)
 				if mode == "wait-and-retry" && reply.Call != nil && reply.Call.ID == "sum" {
 					reply.Delay = 1600 * time.Millisecond
+				}
+				if mode == "separate-outages" && reply.Call != nil && reply.Call.ID == "sum" {
+					select {
+					case <-ready:
+					case <-ctx.Done():
+					}
 				}
 				return reply
 			})
@@ -207,6 +214,16 @@ func TestWorkerExecutionContinuationOutage(t *testing.T) {
 							if n%2 == 0 {
 								http.Error(w, "busy", 503)
 								return
+							}
+						case "separate-outages":
+							// Three groups of 7 retries cost at least 1.26 s in
+							// total. Each is separated by a healthy empty reply.
+							if n < 24 && n%8 != 0 {
+								http.Error(w, "busy", 503)
+								return
+							}
+							if n == 24 {
+								close(ready)
 							}
 						case "outage", "stall":
 							if mode == "stall" && n > 1 {
