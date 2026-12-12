@@ -24,6 +24,9 @@ are refused. Errors omit provider bodies, connection details and credentials.
 - Bounds are 4 MiB of response bytes, 1 MiB per stream line and 128 KiB each
   of assistant text and function arguments. Truncated output (`length`),
   parallel choices or calls, malformed JSON and unsupported finishes fail.
+  Reject duplicate object keys in both ordinary responses and individual
+  SSE data objects, including nested objects, escaped keys and aliases
+  differing only in case. A later value cannot replace an earlier Tool Call.
 - The caller owns request deadlines and retry counts. Transport loss including
   premature stream EOF, timeouts, 5xx and 429 with a valid Retry-After (seconds
   or HTTP date) signal a retry. Other statuses and protocol failures do not.
