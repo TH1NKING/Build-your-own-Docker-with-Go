@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/url"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/migrations"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -50,10 +52,21 @@ func TestAgentctlMigrationConnectionFailureIsDiagnostic(t *testing.T) {
 	}
 }
 
+func bundledVersion(t *testing.T) int {
+	t.Helper()
+	files, err := fs.Glob(migrations.Bundled(), "*.sql")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("list migration files: %v, %v", files, err)
+	}
+	return len(files)
+}
+
 func TestAgentctlMigrationInitializesAndRepeats(t *testing.T) {
 	databaseURL := migrationDatabase(t)
 	binary := buildAgentctl(t)
-	for index, want := range []string{"schema_version=5 applied=5", "schema_version=5 applied=0"} {
+	version := bundledVersion(t)
+	for index, count := range []int{version, 0} {
+		want := fmt.Sprintf("schema_version=%d applied=%d", version, count)
 		output, err := runMigration(t, binary, databaseURL)
 		if err != nil || strings.TrimSpace(output) != want {
 			t.Fatalf("migration invocation %d: %v\n%s\nwant %s", index+1, err, output, want)
@@ -68,7 +81,7 @@ func TestAgentctlMigrationStatusWorksOnReadOnlyConnections(t *testing.T) {
 	query := readOnlyURL.Query()
 	query.Set("default_transaction_read_only", "on")
 	readOnlyURL.RawQuery = query.Encode()
-	for _, want := range []string{"schema_version=0 applied=0", "schema_version=5 applied=0"} {
+	for _, want := range []string{"schema_version=0 applied=0", fmt.Sprintf("schema_version=%d applied=0", bundledVersion(t))} {
 		output, err := runMigration(t, binary, readOnlyURL.String(), "--status")
 		if err != nil || strings.TrimSpace(output) != want {
 			t.Fatalf("read-only migration status: %v\n%s\nwant %s", err, output, want)

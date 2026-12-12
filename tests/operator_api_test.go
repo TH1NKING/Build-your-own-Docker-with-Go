@@ -1,0 +1,133 @@
+package workspace_test
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+)
+
+func startOperator(t *testing.T, binary, database string) (string, func()) {
+	t.Helper()
+	ctx, stop := context.WithCancel(t.Context())
+	cert, key, _ := controlPlaneCertificate(t)
+	cmd := exec.CommandContext(ctx, binary, "--listen=127.0.0.1:0", "--operator-listen=127.0.0.1:0", "--tls-cert", cert, "--tls-key", key)
+	cmd.Env = migrationEnvironment(database)
+	pipe, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	ready := make(chan string, 1)
+	go func() {
+		defer close(done)
+		lines := bufio.NewScanner(pipe)
+		for lines.Scan() {
+			if address, ok := strings.CutPrefix(lines.Text(), "Operator API listening on "); ok {
+				ready <- address
+			}
+		}
+		_ = cmd.Wait()
+	}()
+	halt := func() { stop(); <-done }
+	t.Cleanup(halt)
+	select {
+	case origin := <-ready:
+		return origin + "/operator/v1", halt
+	case <-done:
+		t.Fatal("Control Plane exited at startup")
+	case <-time.After(10 * time.Second):
+		t.Fatal("Operator API did not start")
+	}
+	return "", nil
+}
+
+func operatorRequest(t *testing.T, method, url, body string, want int, target any) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), method, url, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != want {
+		data, _ := io.ReadAll(resp.Body)
+		t.Fatalf("%s %s: HTTP %d, want %d: %s", method, url, resp.StatusCode, want, data)
+	}
+	if target != nil {
+		if err := json.NewDecoder(resp.Body).Decode(target); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestOperatorConversationsSurviveRestart(t *testing.T) {
+	_, db := workerCredentialStore(t)
+	binary := buildControlPlane(t)
+	api, stop := startOperator(t, binary, db)
+	for _, external := range []string{"Origin", "Host"} {
+		req, err := http.NewRequestWithContext(t.Context(), "POST", api+"/conversations", strings.NewReader("{}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if external == "Host" {
+			req.Host = "external.example"
+		} else {
+			req.Header.Set("Origin", "https://external.example")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 403 {
+			t.Errorf("foreign %s: HTTP %d", external, resp.StatusCode)
+		}
+	}
+	type conversation struct{ ID, Title string }
+	var c, other conversation
+	operatorRequest(t, "POST", api+"/conversations", `{"title":"数据分析"}`, 201, &c)
+	operatorRequest(t, "POST", api+"/conversations", `{}`, 201, &other)
+	if c.ID == "" || c.ID == other.ID || c.Title != "数据分析" {
+		t.Fatalf("unexpected conversations: %+v %+v", c, other)
+	}
+	messages := "/conversations/" + c.ID + "/messages"
+	operatorRequest(t, "POST", api+messages, `{"content":"[12, -3]"}`, 201, nil)
+	operatorRequest(t, "POST", api+messages, `{"role":"assistant","content":"injected"}`, 400, nil)
+	operatorRequest(t, "POST", api+messages, `{"content":"   "}`, 400, nil)
+	stop()
+	api, _ = startOperator(t, binary, db)
+	var list []conversation
+	operatorRequest(t, "GET", api+"/conversations", "", 200, &list)
+	if len(list) != 2 || list[0] != other || list[1] != c {
+		t.Fatalf("history: %+v", list)
+	}
+	var restored conversation
+	operatorRequest(t, "GET", api+"/conversations/"+c.ID, "", 200, &restored)
+	if restored != c {
+		t.Errorf("restored: %+v", restored)
+	}
+	var history []struct{ Role, Content string }
+	operatorRequest(t, "GET", api+messages, "", 200, &history)
+	if len(history) != 1 || history[0].Role != "user" || history[0].Content != "[12, -3]" {
+		t.Fatalf("messages: %+v", history)
+	}
+	operatorRequest(t, "GET", api+"/conversations/"+other.ID+"/messages", "", 200, &history)
+	if history == nil || len(history) != 0 {
+		t.Errorf("empty history: %#v", history)
+	}
+	operatorRequest(t, "GET", api+"/conversations/unknown/messages", "", 404, nil)
+}

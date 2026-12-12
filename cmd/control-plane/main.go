@@ -16,7 +16,9 @@ import (
 	"time"
 
 	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/executionqueue"
+	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/operator"
 	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/workerapi"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func main() {
@@ -30,13 +32,14 @@ func run(arguments []string) error {
 	flags := flag.NewFlagSet("control-plane", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	listen := flags.String("listen", "127.0.0.1:8443", "loopback IP and port for the Worker HTTPS API")
+	operatorListen := flags.String("operator-listen", "", "optional loopback IP and port for the private Operator API")
 	certFile := flags.String("tls-cert", "", "PEM server certificate")
 	keyFile := flags.String("tls-key", "", "PEM server private key")
 	leaseDuration := flags.Duration("lease-duration", 2*time.Minute, "duration granted to one Execution")
 	recoveryWindow := flags.Duration("recovery-window", 30*time.Second, "bounded same-Worker recovery window after a missed lease heartbeat")
 	if err := flags.Parse(arguments); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			fmt.Fprintln(os.Stdout, "Usage: control-plane --tls-cert CERT --tls-key KEY [--listen=127.0.0.1:8443] [--lease-duration=2m] [--recovery-window=30s]")
+			fmt.Fprintln(os.Stdout, "Usage: control-plane --tls-cert CERT --tls-key KEY [--listen=127.0.0.1:8443] [--operator-listen=127.0.0.1:8080] [--lease-duration=2m] [--recovery-window=30s]")
 			return nil
 		}
 		return errors.New("invalid Control Plane options (use --help)")
@@ -44,11 +47,11 @@ func run(arguments []string) error {
 	if flags.NArg() != 0 {
 		return errors.New("Control Plane accepts no positional arguments")
 	}
-	host, port, err := net.SplitHostPort(*listen)
-	ip := net.ParseIP(host)
-	portNumber, portErr := strconv.Atoi(port)
-	if err != nil || ip == nil || !ip.IsLoopback() || portErr != nil || portNumber < 0 || portNumber > 65535 {
+	if !loopback(*listen) {
 		return errors.New("--listen must use a loopback IP and valid port")
+	}
+	if *operatorListen != "" && !loopback(*operatorListen) {
+		return errors.New("--operator-listen must use a loopback IP and valid port")
 	}
 	if *certFile == "" || *keyFile == "" {
 		return errors.New("--tls-cert and --tls-key are required")
@@ -96,27 +99,55 @@ func run(arguments []string) error {
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    16 << 10,
 	}
-	completed := make(chan error, 1)
+	completed := make(chan error, 2)
+	defer server.Close()
+	var private *http.Server
+	var local net.Listener
+	if *operatorListen != "" {
+		db, err := pgxpool.New(ctx, os.Getenv("AGENT_DATABASE_URL"))
+		if err != nil {
+			return errors.New("invalid Operator database configuration")
+		}
+		defer db.Close()
+		local, err = net.Listen("tcp", *operatorListen)
+		if err != nil {
+			return errors.New("cannot bind loopback Operator API listener")
+		}
+		defer local.Close()
+		private = &http.Server{Handler: operator.NewHandler(db), ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
+		defer private.Close()
+	}
 	go func() { completed <- server.ServeTLS(listener, "", "") }()
 	fmt.Fprintf(os.Stdout, "Worker API listening on https://%s\n", listener.Addr())
+	if private != nil {
+		go func() { completed <- private.Serve(local) }()
+		fmt.Fprintf(os.Stdout, "Operator API listening on http://%s\n", local.Addr())
+	}
 	select {
 	case err := <-completed:
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}
-		return errors.New("Worker API HTTPS listener failed")
+		return errors.New("Control Plane listener failed")
 	case <-ctx.Done():
 		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancelShutdown()
+		if private != nil {
+			_ = private.Shutdown(shutdownCtx)
+		}
 		if err := server.Shutdown(shutdownCtx); err != nil {
 			_ = server.Close()
 			return errors.New("Worker API graceful shutdown deadline exceeded")
 		}
-		if err := <-completed; err != nil && !errors.Is(err, http.ErrServerClosed) {
-			return errors.New("Worker API HTTPS listener failed during shutdown")
-		}
 		return nil
 	}
+}
+
+func loopback(address string) bool {
+	host, port, err := net.SplitHostPort(address)
+	number, portErr := strconv.Atoi(port)
+	return err == nil && net.ParseIP(host).IsLoopback() && portErr == nil && number >= 0 && number <= 65535
 }
 
 // Recovery must converge even when no Worker or Operator is polling a record.
