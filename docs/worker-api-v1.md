@@ -91,7 +91,7 @@ HTTP 读头期限 5 秒，读写期限 35 秒，最多 64 个并发请求、每�
 
 `executionqueue.EnqueueTx` 与模型决策、事件共用一个事务。普通 Claim 只领取没有前序步骤的任务。后续步骤由原 Worker 用前一步的 ID、代际和 Sandbox ID 轮询 `next`，在同一事务中转移唯一的槽位。确认丢失后重试只会拿到同一个后续任务。过期租约须先确认原 Sandbox 存活并完成恢复。
 
-`next` 正常返回暂无任务时重置连续故障计时。心跳正常但 `next` 持续失败时，按独立的 `--report-timeout` 结束等待。整段连接中断仍受原恢复窗口约束。若交接回包丢失，随后收到取消或无法确认交接，Worker 在销毁 Sandbox 后先释放已知租约，再查 Outstanding，只补释放同一 Run、同一 Sandbox 的后继预留。库存不会用于启动 Python。
+`next` 只有显式返回 `{"done":false}` 且无后继租约时才重置连续故障计时。完整响应中的 `done` 缺失、重复或非布尔值属于协议错误，Worker 停止等待并核对槽位。心跳正常但 `next` 持续失败时，按独立的 `--report-timeout` 结束等待，重试间隔也计入该时限。整段连接中断仍受原恢复窗口约束。若交接回包丢失，随后收到取消或无法确认交接，Worker 在销毁 Sandbox 后先释放已知租约，再查 Outstanding，只补释放同一 Run、同一 Sandbox 的后继预留。库存不会用于启动 Python。
 
 领取事务先锁 Worker 行并验证凭据，检查未释放预留数量低于配置容量，再通过 `FOR UPDATE SKIP LOCKED` 选择 `queued` Execution，原子写入 Worker、租约代际、期限和容量占用。队列为空或没有名额时均返回 `204`，不会先领取再等待本地资源。
 

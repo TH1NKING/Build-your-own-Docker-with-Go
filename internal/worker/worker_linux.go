@@ -335,7 +335,12 @@ func (node *Node) waitNext(m *leaseMonitor, lease workerapi.Lease, sandboxID str
 			m.reportUnavailable()
 		}
 		uncertain = err != nil
-		if waitErr := pause(m.ctx, node.config.RetryInterval); waitErr != nil {
+		delay := node.config.RetryInterval
+		if uncertain {
+			// A long retry interval must not extend a failing poll's budget.
+			delay = min(delay, remaining-time.Since(started))
+		}
+		if waitErr := pause(m.ctx, delay); waitErr != nil {
 			return nil, errors.Join(errNextUnavailable, waitErr)
 		}
 		if err != nil {
