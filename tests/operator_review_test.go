@@ -23,6 +23,7 @@ import (
 // hand to control the order of ACKs, expiry and cancellation. No sweeper runs:
 // durable decisions must remain correct even between recovery sweeps.
 type reviewPlane struct {
+	db        *pgxpool.Pool
 	api       string
 	worker    *workerapi.Client
 	stopLoop  func()
@@ -61,7 +62,7 @@ func reviewServer(t *testing.T, handler http.Handler) *reviewPlane {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &reviewPlane{api: web.URL + "/operator/v1", worker: w}
+	p := &reviewPlane{db: db, api: web.URL + "/operator/v1", worker: w}
 	p.startLoop = func() {
 		loop, stop := context.WithCancel(ctx)
 		done := make(chan struct{})
@@ -159,23 +160,31 @@ func reviewCall() modelsim.Reply {
 
 func (p *reviewPlane) claim(t *testing.T) (string, workerapi.Lease) {
 	t.Helper()
+	return p.claimSandbox(t, "original")
+}
+
+func (p *reviewPlane) claimSandbox(t *testing.T, sandbox string) (string, workerapi.Lease) {
+	t.Helper()
 	c := createConversation(t, p.api)
 	r := submitMessage(t, c, "test")
 	l, err := p.worker.Claim(t.Context(), 4*time.Second)
 	if err != nil || l == nil || l.AgentRunID != r.ID {
 		t.Fatalf("claim: %+v %v", l, err)
 	}
-	if err := p.worker.BindSandbox(t.Context(), *l, "original"); err != nil {
+	if err := p.worker.BindSandbox(t.Context(), *l, sandbox); err != nil {
 		t.Fatal(err)
 	}
 	return c, *l
 }
 
+func reviewResult(l workerapi.Lease) sandboxsupervisor.ExecutePythonResult {
+	return sandboxsupervisor.ExecutePythonResult{ExecutionID: l.ExecutionID, TerminalReason: "exited", Stdout: "37\n",
+		ResourceUsage: sandboxsupervisor.ExecutionResourceUsage{WallNS: int64(37 * time.Millisecond)}}
+}
+
 func (p *reviewPlane) report(t *testing.T, l workerapi.Lease) {
 	t.Helper()
-	res := sandboxsupervisor.ExecutePythonResult{ExecutionID: l.ExecutionID, TerminalReason: "exited", Stdout: "37\n",
-		ResourceUsage: sandboxsupervisor.ExecutionResourceUsage{WallNS: int64(37 * time.Millisecond)}}
-	if err := p.worker.Complete(t.Context(), l, res); err != nil {
+	if err := p.worker.Complete(t.Context(), l, reviewResult(l)); err != nil {
 		t.Fatal(err)
 	}
 }
