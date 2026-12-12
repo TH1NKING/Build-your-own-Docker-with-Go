@@ -119,27 +119,46 @@ func (s *Store) renew(ctx context.Context, token, id string, generation int64, s
 	if err != nil {
 		return authority, err
 	}
-	// Completion may have committed while its HTTPS acknowledgement was lost.
-	// Monitoring may observe it, but must not renew or overwrite that outcome.
-	err = tx.QueryRow(ctx, `SELECT id,agent_run_id,generation,lease_expires_at,recovery_until,clock_timestamp(),state FROM control_plane.executions WHERE id=$1 AND worker_id=$2 AND generation=$3 AND sandbox_id=$4 AND state IN ('completed','cancelled') AND $5::timestamptz>clock_timestamp()`, id, worker.ID, generation, sandboxID, worker.ExpiresAt).Scan(&authority.Lease.ExecutionID, &authority.Lease.AgentRunID, &authority.Lease.Generation, &authority.Lease.ExpiresAt, &authority.RecoveryUntil, &authority.ServerTime, &authority.State)
-	if err == nil {
-		if authority.State == "cancelled" {
-			return Authority{}, ErrCancelled
-		}
-		return authority, nil
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return Authority{}, databaseError(ctx)
-	}
-	err = tx.QueryRow(ctx, `UPDATE control_plane.executions SET state='leased',lease_expires_at=clock_timestamp()+$5::bigint*interval '1 millisecond',recovery_until=clock_timestamp()+$6::bigint*interval '1 millisecond' WHERE id=$1 AND worker_id=$2 AND generation=$3 AND sandbox_id=$4 AND NOT capacity_released AND ((NOT $8 AND state='leased' AND lease_expires_at>clock_timestamp()) OR ($8 AND state IN ('leased','recovering') AND recovery_until>clock_timestamp())) AND $7::timestamptz>clock_timestamp() RETURNING id,agent_run_id,generation,lease_expires_at,recovery_until,clock_timestamp()`, id, worker.ID, generation, sandboxID, s.leaseDuration.Milliseconds(), (s.leaseDuration+s.recoveryWindow).Milliseconds(), worker.ExpiresAt, recovering).Scan(&authority.Lease.ExecutionID, &authority.Lease.AgentRunID, &authority.Lease.Generation, &authority.Lease.ExpiresAt, &authority.RecoveryUntil, &authority.ServerTime)
+	// A predicate on UPDATE can be evaluated before a row-lock wait. Lock
+	// the exact binding first, then sample one database time for both checks
+	// and the new deadlines. A plain heartbeat cannot perform recovery.
+	err = tx.QueryRow(ctx, `SELECT id,agent_run_id,generation,lease_expires_at,recovery_until,state
+	    FROM control_plane.executions
+	    WHERE id=$1 AND worker_id=$2 AND generation=$3 AND sandbox_id=$4
+	      AND NOT capacity_released AND NOT cleanup_unknown FOR UPDATE`,
+		id, worker.ID, generation, sandboxID).Scan(&authority.Lease.ExecutionID,
+		&authority.Lease.AgentRunID, &authority.Lease.Generation, &authority.Lease.ExpiresAt,
+		&authority.RecoveryUntil, &authority.State)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Authority{}, ErrLease
 	}
-	if err != nil {
+	if err != nil || tx.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&authority.ServerTime) != nil {
 		return Authority{}, databaseError(ctx)
 	}
+	now := authority.ServerTime
+	if !worker.ExpiresAt.After(now) {
+		return Authority{}, workercredential.ErrUnauthenticated
+	}
+	switch authority.State {
+	case "completed":
+		// A successful report may have lost its reply. Never extend it.
+		return authority, nil
+	case "cancelled":
+		return Authority{}, ErrCancelled
+	case "leased", "recovering":
+		if !authority.RecoveryUntil.After(now) || !recovering && (authority.State != "leased" || !authority.Lease.ExpiresAt.After(now)) {
+			return Authority{}, ErrLease
+		}
+	default:
+		return Authority{}, ErrLease
+	}
 	authority.State = "leased"
-	if tx.Commit(ctx) != nil {
+	authority.Lease.ExpiresAt = now.Add(s.leaseDuration)
+	authority.RecoveryUntil = authority.Lease.ExpiresAt.Add(s.recoveryWindow)
+	_, err = tx.Exec(ctx, `UPDATE control_plane.executions SET state='leased',
+	    lease_expires_at=$2,recovery_until=$3 WHERE id=$1`,
+		id, authority.Lease.ExpiresAt, authority.RecoveryUntil)
+	if err != nil || tx.Commit(ctx) != nil {
 		return Authority{}, databaseError(ctx)
 	}
 	return authority, nil

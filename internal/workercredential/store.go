@@ -194,18 +194,26 @@ func (store *Store) List(ctx context.Context) ([]Worker, error) {
 	return workers, nil
 }
 
-// AuthenticateTx locks the Worker row until the caller commits or rolls back.
-// Perform the authorized state change in this same transaction, so credential
-// revocation and rotation cannot race between authentication and the mutation.
-// A failed authentication must not be followed by any authorized operation.
+// AuthenticateTx shares the credential lock with other slots. Revocation
+// and rotation still serialize with the entire authorized transaction.
 func AuthenticateTx(ctx context.Context, tx pgx.Tx, token string) (Worker, error) {
+	return authenticate(ctx, tx, token, "FOR SHARE")
+}
+
+// LockCapacity serializes claims and changes to the slot limit so they
+// count reservations only after the previous claimant has committed.
+func LockCapacity(ctx context.Context, tx pgx.Tx, token string) (Worker, error) {
+	return authenticate(ctx, tx, token, "FOR UPDATE")
+}
+
+func authenticate(ctx context.Context, tx pgx.Tx, token, lock string) (Worker, error) {
 	if !validToken(token) {
 		return Worker{}, ErrUnauthenticated
 	}
 	digest := sha256.Sum256([]byte(token))
 	var worker Worker
 	err := tx.QueryRow(ctx, `SELECT id, credential_generation, created_at, expires_at, revoked_at
-		FROM control_plane.worker_nodes WHERE credential_sha256=$1 FOR UPDATE`, digest[:]).Scan(
+		FROM control_plane.worker_nodes WHERE credential_sha256=$1 `+lock, digest[:]).Scan(
 		&worker.ID, &worker.Generation, &worker.CreatedAt, &worker.ExpiresAt, &worker.RevokedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Worker{}, ErrUnauthenticated

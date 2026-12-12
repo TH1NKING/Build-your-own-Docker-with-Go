@@ -130,7 +130,7 @@ func (s *Store) Claim(ctx context.Context, token string) (*Lease, error) {
 		return nil, databaseError(ctx)
 	}
 	defer rollback(tx)
-	worker, err := workercredential.AuthenticateTx(ctx, tx, token)
+	worker, err := workercredential.LockCapacity(ctx, tx, token)
 	if err != nil {
 		return nil, err
 	}

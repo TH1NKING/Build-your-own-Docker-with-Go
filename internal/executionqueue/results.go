@@ -48,11 +48,8 @@ func (s *Store) transition(ctx context.Context, token, id string, generation int
 		return databaseError(ctx)
 	}
 	defer rollback(tx)
-	worker, err := workercredential.AuthenticateTx(ctx, tx, token)
-	if err != nil {
-		return err
-	}
-	// Cancellation takes the Run lock first. Use the same order here.
+	// Take the Run before the credential and Execution. A blocked report
+	// must not prevent another slot from renewing or a token being revoked.
 	// Standalone queue entries have no Agent Step or Run to update.
 	var run agentrun.Run
 	if result != nil {
@@ -61,6 +58,10 @@ func (s *Store) transition(ctx context.Context, token, id string, generation int
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return databaseError(ctx)
 		}
+	}
+	worker, err := workercredential.AuthenticateTx(ctx, tx, token)
+	if err != nil {
+		return err
 	}
 	var owner, state string
 	var current int64
