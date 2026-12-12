@@ -68,14 +68,10 @@ func (s *Server) cancel(w http.ResponseWriter, req *http.Request) {
 		if err != nil || r.FinishedAt != nil {
 			return err
 		}
-		progress, err := lockProgress(ctx, tx, r)
-		if err != nil {
-			return err
-		}
-		if progress == "worker_lost" {
-			return r.Finish(ctx, tx, "failed", "worker_lost")
-		}
-		return r.Finish(ctx, tx, "cancelled", "operator_cancelled")
+		_, err = withReservation(ctx, tx, r, func(tx pgx.Tx, _ bool) error {
+			return r.Finish(ctx, tx, "cancelled", "operator_cancelled")
+		})
+		return err
 	})
 	if err != nil {
 		result(w, 200, nil, err)

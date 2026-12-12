@@ -75,44 +75,50 @@ func (s *Server) advance(ctx context.Context) (Run, error) {
 		if r.State != "pending" && r.State != "model" && r.ResumeState == "" {
 			return observe(ctx, tx, r)
 		}
-		lease, err := lockProgress(ctx, tx, r)
-		if err != nil {
+		lost, err := withReservation(ctx, tx, r, func(tx pgx.Tx, recovering bool) error {
+			next = Run{}
+			switch {
+			case recovering && r.ResumeState == "":
+				return pauseModel(ctx, tx, r)
+			case recovering:
+				return pgx.ErrNoRows
+			case r.ResumeState != "":
+				return resumeModel(ctx, tx, r)
+			}
+			var err error
+			next, err = beginAttempt(ctx, tx, r)
 			return err
-		}
-		switch {
-		case lease == "worker_lost":
+		})
+		if lost {
 			lostID = r.ID
-			return r.Finish(ctx, tx, "failed", "worker_lost")
-		case lease == "recovering" && r.ResumeState == "":
-			return pauseModel(ctx, tx, r)
-		case lease == "recovering":
-			return pgx.ErrNoRows
-		case r.ResumeState != "":
-			return resumeModel(ctx, tx, r)
+			next = Run{}
 		}
-		if r.Attempts >= 12 || r.DecisionAttempts >= 3 {
-			return r.Finish(ctx, tx, "failed", "model_attempt_limit")
-		}
-		// Reserve the attempt before sending. If the process dies mid-stream,
-		// the next Control Plane may resume after the original request deadline.
-		r.State = "model"
-		r.Attempts++
-		r.DecisionAttempts++
-		started, err := tx.Exec(ctx, `UPDATE control_plane.agent_runs SET state='model',attempts=$2,decision_attempts=$3,
-            next_attempt_at=clock_timestamp()+$4::bigint*interval '1 second' WHERE id=$1 AND next_attempt_at<=clock_timestamp()`, r.ID, r.Attempts, r.DecisionAttempts, int64(modelTimeout/time.Second)+5)
-		if err != nil {
-			return err
-		}
-		if started.RowsAffected() == 0 {
-			return pgx.ErrNoRows
-		}
-		next = r
-		return r.Emit(ctx, tx, agentrun.Event{Type: "model_started"})
+		return err
 	})
 	if err == nil && lostID != "" {
 		s.stopRequest(lostID)
 	}
 	return next, err
+}
+
+func beginAttempt(ctx context.Context, tx pgx.Tx, r Run) (Run, error) {
+	if r.Attempts >= 12 || r.DecisionAttempts >= 3 {
+		return Run{}, r.Finish(ctx, tx, "failed", "model_attempt_limit")
+	}
+	// Reserve the attempt before sending. If the process dies mid-stream,
+	// the next Control Plane may resume after the original request deadline.
+	r.State = "model"
+	r.Attempts++
+	r.DecisionAttempts++
+	started, err := tx.Exec(ctx, `UPDATE control_plane.agent_runs SET state='model',attempts=$2,decision_attempts=$3,
+            next_attempt_at=clock_timestamp()+$4::bigint*interval '1 second' WHERE id=$1 AND next_attempt_at<=clock_timestamp()`, r.ID, r.Attempts, r.DecisionAttempts, int64(modelTimeout/time.Second)+5)
+	if err != nil {
+		return Run{}, err
+	}
+	if started.RowsAffected() == 0 {
+		return Run{}, pgx.ErrNoRows
+	}
+	return r, r.Emit(ctx, tx, agentrun.Event{Type: "model_started"})
 }
 
 func (s *Server) messagesForDecision(ctx context.Context, r Run) ([]model.Message, error) {
@@ -162,20 +168,15 @@ func (s *Server) duringAttempt(ctx context.Context, r Run, apply func(pgx.Tx, bo
 		if err != nil {
 			return err
 		}
-		lease, err := lockProgress(ctx, tx, r)
-		if err != nil {
-			return err
-		}
-		if lease == "worker_lost" {
-			return r.Finish(ctx, tx, "failed", "worker_lost")
-		}
-		if lease == "recovering" && !paused {
-			if err := pauseModel(ctx, tx, r); err != nil {
-				return err
+		_, err = withReservation(ctx, tx, r, func(tx pgx.Tx, recovering bool) error {
+			if recovering && !paused {
+				if err := pauseModel(ctx, tx, r); err != nil {
+					return err
+				}
 			}
-			paused = true
-		}
-		return apply(tx, paused)
+			return apply(tx, paused || recovering)
+		})
+		return err
 	})
 }
 
