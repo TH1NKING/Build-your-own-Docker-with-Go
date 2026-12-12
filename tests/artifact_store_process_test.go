@@ -2,6 +2,7 @@ package workspace_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -34,7 +36,7 @@ func TestArtifactStoreWriterProcess(t *testing.T) {
 	}
 	for _, mode := range []string{"finish", "kill"} {
 		t.Run(mode, func(t *testing.T) {
-			dir := t.TempDir()
+			dir := privateArtifactDirectory(t)
 			path, err := os.Executable()
 			if err != nil {
 				t.Fatal(err)
@@ -68,6 +70,12 @@ func TestArtifactStoreWriterProcess(t *testing.T) {
 			// Reopening must neither expose partial bytes nor remove a live upload.
 			observer := openArtifactDirectory(t, dir)
 			assertMissing(t, observer, key)
+			if runtime.GOOS == "linux" {
+				partial, err := os.ReadFile(singleStoredFile(t, dir))
+				if err != nil || !bytes.HasSuffix(partial, []byte("a")) {
+					t.Fatalf("first chunk missing from live upload: %v", err)
+				}
+			}
 			if mode == "kill" {
 				if err := cmd.Process.Kill(); err != nil {
 					t.Fatal(err)
@@ -82,6 +90,11 @@ func TestArtifactStoreWriterProcess(t *testing.T) {
 			waited = true
 			if ctx.Err() != nil || (mode == "finish" && err != nil) || (mode == "kill" && err == nil) {
 				t.Fatalf("writer %s: %v, %v", mode, err, ctx.Err())
+			}
+			if mode == "kill" && runtime.GOOS == "linux" {
+				if status := cmd.ProcessState.Sys().(syscall.WaitStatus); status.Signal() != syscall.SIGKILL {
+					t.Fatalf("expected SIGKILL, got %v", cmd.ProcessState)
+				}
 			}
 			next := openArtifactDirectory(t, dir)
 			if mode == "kill" {
@@ -99,7 +112,7 @@ func TestArtifactStoreWriterProcess(t *testing.T) {
 }
 
 func TestArtifactStoreFailedWriteCleansStaging(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateArtifactDirectory(t)
 	s := openArtifactDirectory(t, dir)
 	k := artifactstore.Key{Namespace: artifactstore.Attachment, ScopeID: "one", ID: "failed"}
 	m := artifactstore.Metadata{Size: 3, SHA256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}
