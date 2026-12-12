@@ -1,0 +1,208 @@
+package workspace_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/executionqueue"
+	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/model"
+	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/operator"
+	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/sandboxsupervisor"
+	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/workerapi"
+	"github.com/TH1NKING/Build-your-own-Docker-with-Go/tests/modelsim"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// Control Plane protocol tests drive an authenticated Worker API client by
+// hand to control the order of ACKs, expiry and cancellation. No sweeper runs:
+// durable decisions must remain correct even between recovery sweeps.
+type reviewPlane struct {
+	api      string
+	worker   *workerapi.Client
+	stopLoop func()
+}
+
+func reviewServer(t *testing.T, handler http.Handler) *reviewPlane {
+	t.Helper()
+	ctx := t.Context()
+	creds, url := workerCredentialStore(t)
+	db, err := pgxpool.New(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(db.Close)
+	upstream := httptest.NewServer(handler)
+	t.Cleanup(upstream.Close)
+	client, err := model.New(upstream.URL+"/v1", "fixture", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := operator.New(db, client, 10*time.Minute)
+	web := httptest.NewServer(app.Handler())
+	t.Cleanup(web.Close)
+	store, err := executionqueue.NewStoreWithRecovery(url, 600*time.Millisecond, 900*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tls := httptest.NewTLSServer(workerapi.NewHandler(store))
+	t.Cleanup(tls.Close)
+	issued, err := creds.Provision(ctx, "review-worker", time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := workerapi.NewClient(tls.URL, issued.Token, tls.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	loop, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { defer close(done); app.Run(loop) }()
+	halt := func() { stop(); <-done }
+	t.Cleanup(halt)
+	return &reviewPlane{web.URL + "/operator/v1", w, halt}
+}
+
+func reviewCall() modelsim.Reply {
+	return modelsim.Reply{Call: &model.ToolCall{ID: "call-1", Type: "function", Function: model.Function{
+		Name: "execute_python", Arguments: `{"source":"print(37)"}`}}}
+}
+
+func (p *reviewPlane) claim(t *testing.T) (string, workerapi.Lease) {
+	t.Helper()
+	c := createConversation(t, p.api)
+	r := submitMessage(t, c, "test")
+	l, err := p.worker.Claim(t.Context(), 4*time.Second)
+	if err != nil || l == nil || l.AgentRunID != r.ID {
+		t.Fatalf("claim: %+v %v", l, err)
+	}
+	if err := p.worker.BindSandbox(t.Context(), *l, "original"); err != nil {
+		t.Fatal(err)
+	}
+	return c, *l
+}
+
+func (p *reviewPlane) report(t *testing.T, l workerapi.Lease) {
+	t.Helper()
+	res := sandboxsupervisor.ExecutePythonResult{ExecutionID: l.ExecutionID, TerminalReason: "exited", Stdout: "37\n",
+		ResourceUsage: sandboxsupervisor.ExecutionResourceUsage{WallNS: int64(37 * time.Millisecond)}}
+	if err := p.worker.Complete(t.Context(), l, res); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOperatorLostWorkerFencesModel(t *testing.T) {
+	for _, action := range []string{"answer", "tool"} {
+		t.Run(action, func(t *testing.T) {
+			entered := make(chan struct{}, 1)
+			release := make(chan struct{})
+			p := reviewServer(t, modelsim.Handler(func(req modelsim.Request) modelsim.Reply {
+				if req.Messages[len(req.Messages)-1].Role == "user" {
+					return reviewCall()
+				}
+				entered <- struct{}{}
+				select {
+				case <-release:
+				case <-t.Context().Done():
+				}
+				if action == "tool" {
+					return reviewCall()
+				}
+				return modelsim.Reply{Content: "late answer"}
+			}))
+			c, l := p.claim(t)
+			p.report(t, l)
+			select {
+			case <-entered:
+			case <-time.After(4 * time.Second):
+				t.Fatal("second decision never started")
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				list, err := p.worker.Outstanding(t.Context())
+				if err != nil || len(list) != 1 || time.Now().After(deadline) {
+					t.Fatalf("expected worker_lost: %+v %v", list, err)
+				}
+				if list[0].State == "worker_lost" {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			close(release)
+			var run observedRun
+			for {
+				operatorRequest(t, "GET", p.api+"/runs/"+l.AgentRunID, "", 200, &run)
+				if run.State == "failed" || run.State == "succeeded" || run.ToolCalls > 1 || time.Now().After(deadline) {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			if run.State != "failed" || run.Reason != "worker_lost" || run.ToolCalls != 1 || run.ExecutionNS != 37000000 {
+				t.Fatalf("Worker API already reports worker_lost, Run=%+v", run)
+			}
+			var messages []struct{ Role string }
+			operatorRequest(t, "GET", c+"/messages", "", 200, &messages)
+			if len(messages) != 1 || messages[0].Role != "user" {
+				t.Fatalf("published a stale response: %+v", messages)
+			}
+			events := readEvents(t, p.api, l.AgentRunID, 0, "")
+			if events[len(events)-1].Reason != "worker_lost" {
+				t.Fatalf("lost outcome: %+v", events)
+			}
+		})
+	}
+}
+
+func TestOperatorCancelAfterAcknowledgedResult(t *testing.T) {
+	p := reviewServer(t, modelsim.Handler(func(modelsim.Request) modelsim.Reply { return reviewCall() }))
+	_, l := p.claim(t)
+	// Pause the observer so cancellation is guaranteed to precede its next poll.
+	p.stopLoop()
+	p.report(t, l)
+	p.report(t, l)
+	path := p.api + "/runs/" + l.AgentRunID
+	var before, after observedRun
+	operatorRequest(t, "GET", path, "", 200, &before)
+	operatorRequest(t, "POST", path+"/cancel", "{}", 200, &after)
+	p.report(t, l)
+	operatorRequest(t, "POST", path+"/cancel", "{}", 200, &after)
+	events := readEvents(t, p.api, l.AgentRunID, 0, "")
+	var results, finished int
+	for _, e := range events {
+		switch e.Type {
+		case "result":
+			var result sandboxsupervisor.ExecutePythonResult
+			if err := json.Unmarshal([]byte(e.Text), &result); err != nil || result.Stdout != "37\n" || result.ExecutionID != l.ExecutionID || finished != 0 {
+				t.Fatalf("invalid result: %+v", e)
+			}
+			results++
+		case "finished":
+			finished++
+		}
+	}
+	if before.ExecutionNS != 37000000 || after.ExecutionNS != 37000000 || after.State != "cancelled" || results != 1 || finished != 1 {
+		t.Fatalf("37 ms acknowledged, before=%+v after=%+v results=%d finished=%d", before, after, results, finished)
+	}
+}
+
+func TestOperatorRejectsDuplicateModelFieldsBeforeClaim(t *testing.T) {
+	const call1 = `[{"index":0,"id":"c1","type":"function","function":{"name":"execute_python","arguments":"{\"source\":\"print(1)\"}"}}]`
+	const call2 = `[{"index":0,"id":"c2","type":"function","function":{"name":"execute_python","arguments":"{\"source\":\"print(2)\"}"}}]`
+	p := reviewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, `data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":%s,"tool_calls":%s},"finish_reason":"tool_calls"}]}`+"\n\ndata: [DONE]\n\n", call1, call2)
+	}))
+	run := submitMessage(t, createConversation(t, p.api), "test duplicate fields")
+	lease, err := p.worker.Claim(t.Context(), 900*time.Millisecond)
+	if err != nil || lease != nil {
+		t.Fatalf("ambiguous tool reached Worker: %+v %v", lease, err)
+	}
+	end := waitForState(t, p.api, run.ID, "failed")
+	if end.Reason != "model_protocol" || end.ToolCalls != 0 || end.Attempts != 1 {
+		t.Fatal(end)
+	}
+}

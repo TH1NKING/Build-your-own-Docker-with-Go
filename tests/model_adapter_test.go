@@ -133,6 +133,10 @@ func TestModelAdapterWireContract(t *testing.T) {
 
 func TestModelAdapterRejectsAmbiguousDecisions(t *testing.T) {
 	for _, raw := range []string{
+		`{"choices":[],"choices":[{"message":{"role":"assistant","content":"a"},"finish_reason":"stop"}]}`,
+		`{"choices":[{"message":{"role":"assistant","content":"a","con\u0074ent":"b"},"finish_reason":"stop"}]}`,
+		`{"choices":[{"message":{"role":"assistant","content":"a","CONTENT":"b"},"finish_reason":"stop"}]}`,
+		`{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"f","arguments":"{}","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`,
 		`{"choices":[{"message":{"role":"assistant","content":"incomplete"},"finish_reason":"length"}]}`,
 		`{"choices":[{"message":{"role":"assistant","content":"a"},"finish_reason":"stop"},{}]}`,
 		`{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"f","arguments":"{}"}},{"id":"b"}]},"finish_reason":"tool_calls"}]}`,

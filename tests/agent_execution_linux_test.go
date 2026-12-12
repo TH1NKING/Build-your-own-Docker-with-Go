@@ -23,7 +23,7 @@ import (
 	"github.com/TH1NKING/Build-your-own-Docker-with-Go/tests/modelsim"
 )
 
-func unprivilegedWorkerFixture(t *testing.T) (sandboxSupervisorFixture, string) {
+func unprivilegedWorkerFixture(t *testing.T, args ...string) (sandboxSupervisorFixture, string) {
 	t.Helper()
 	setpriv, err := exec.LookPath("setpriv")
 	if err != nil {
@@ -38,7 +38,8 @@ func unprivilegedWorkerFixture(t *testing.T) (sandboxSupervisorFixture, string) 
 		t.Fatal(err)
 	}
 	fixture.launchPrefix = []string{setpriv, "--regid=65534", "--clear-groups"}
-	t.Cleanup(startSandboxSupervisor(t, fixture, "--subuid-start", "200000", "--subgid-start", "400000", "--subid-count", "131072"))
+	options := []string{"--subuid-start", "200000", "--subgid-start", "400000", "--subid-count", "131072"}
+	t.Cleanup(startSandboxSupervisor(t, fixture, append(options, args...)...))
 	return fixture, identity
 }
 
@@ -54,8 +55,12 @@ type agentLab struct {
 
 // Every process runs the shipped binary. Only the external model is simulated.
 func newAgentLab(t *testing.T, choose func(modelsim.Request) modelsim.Reply, options ...string) *agentLab {
+	return agentWithSupervisor(t, choose, nil, options...)
+}
+
+func agentWithSupervisor(t *testing.T, choose func(modelsim.Request) modelsim.Reply, supervisor []string, options ...string) *agentLab {
 	t.Helper()
-	fixture, identity := unprivilegedWorkerFixture(t)
+	fixture, identity := unprivilegedWorkerFixture(t, supervisor...)
 	credentials, db := workerCredentialStore(t)
 	provider := httptest.NewServer(modelsim.Handler(choose))
 	t.Cleanup(provider.Close)

@@ -126,3 +126,51 @@ func TestWorkerExecutionAgentColdSandbox(t *testing.T) {
 	t.Logf("installed profile: first CreateSandbox RPC %v, DestroySandbox RPC %v", warm.Sub(start), time.Since(warm))
 	assertNoResourceCgroups(t)
 }
+
+func TestWorkerExecutionAgentResultPressure(t *testing.T) {
+	// Two legal Runs, with seven decisions each. Each call reserves 16 MiB
+	// before launching, so retaining all prior copies would exceed 128 MiB.
+	ready := make(chan struct{}, 2)
+	release := make(chan struct{})
+	lab := agentWithSupervisor(t, func(req modelsim.Request) modelsim.Reply {
+		input := req.Messages[1].Content
+		n := (len(req.Messages) - 2) / 2
+		if n == 4 {
+			ready <- struct{}{}
+			select {
+			case <-release:
+			case <-t.Context().Done():
+			}
+		}
+		if n > 0 {
+			result, ok := resultFromRequest(req)
+			if !ok || result.ExitCode != 0 {
+				return modelsim.Reply{Status: 400}
+			}
+			if n == 7 {
+				return modelsim.Reply{Content: result.Stdout}
+			}
+		}
+		return pythonReply(fmt.Sprintf("append_%d", n), `with open("series","a") as f:
+    f.write(input())
+print(open("series").read())`, input)
+	}, []string{"--stdout-bytes=8388608", "--stderr-bytes=8388608"})
+	lab.startWorker()
+	c1, c2 := createConversation(t, lab.api), createConversation(t, lab.api)
+	a, b := submitMessage(t, c1, "x"), submitMessage(t, c2, "y")
+	for range 2 {
+		select {
+		case <-ready:
+		case <-time.After(12 * time.Second):
+			t.Fatal("Runs could not reach four results each")
+		}
+	}
+	close(release)
+	for _, r := range []observedRun{a, b} {
+		waitForState(t, lab.api, r.ID, "succeeded")
+	}
+	if answer(t, c1) != "xxxxxxx\n" || answer(t, c2) != "yyyyyyy\n" {
+		t.Fatal("Workspace content changed across handoffs")
+	}
+	lab.cleaned(t)
+}
