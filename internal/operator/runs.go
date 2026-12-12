@@ -62,6 +62,14 @@ func (s *Server) run(w http.ResponseWriter, req *http.Request) {
 // Terminal transitions contend for the same Run lock. Even after restart,
 // another cancel returns the committed outcome without emitting a new event.
 func (s *Server) cancel(w http.ResponseWriter, req *http.Request) {
+	var body *struct{}
+	if !decode(w, req, &body) {
+		return
+	}
+	if body == nil {
+		fail(w, 400, "invalid_request")
+		return
+	}
 	ctx, id := req.Context(), req.PathValue("id")
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		r, err := agentrun.Scan(tx.QueryRow(ctx, `SELECT `+agentrun.Columns+` FROM control_plane.agent_runs WHERE id=$1 FOR UPDATE`, id))
@@ -88,6 +96,9 @@ func (s *Server) runs(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	runs, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Run])
+	if len(runs) == 0 && err == nil {
+		err = s.checkConversation(req)
+	}
 	result(w, 200, runs, err)
 }
 

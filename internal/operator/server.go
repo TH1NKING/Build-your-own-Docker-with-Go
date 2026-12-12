@@ -145,9 +145,14 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 	}
 	messages, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Message])
 	if len(messages) == 0 && err == nil {
-		err = s.db.QueryRow(ctx, `SELECT id FROM control_plane.conversations WHERE id=$1`, id).Scan(&id)
+		err = s.checkConversation(r)
 	}
 	result(w, 200, messages, err)
+}
+
+func (s *Server) checkConversation(r *http.Request) error {
+	var id string
+	return s.db.QueryRow(r.Context(), `SELECT id FROM control_plane.conversations WHERE id=$1`, r.PathValue("id")).Scan(&id)
 }
 
 func (s *Server) submit(w http.ResponseWriter, r *http.Request) {
