@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 )
 
 type executePythonParameters struct {
+	RemainingNS int64    `json:"remaining_ns,omitempty"`
 	SandboxID   string   `json:"sandbox_id"`
 	ExecutionID string   `json:"execution_id"`
 	Source      string   `json:"source"`
@@ -25,7 +27,7 @@ const initTransportTimeout = 5 * time.Second
 
 func (service *server) executePythonResponse(operation *controlOperation, requestID string, raw json.RawMessage) responseEnvelope {
 	var parameters executePythonParameters
-	if err := decodeStrictJSON(raw, &parameters, "sandbox_id", "execution_id", "source", "stdin", "output_paths"); err != nil || parameters.Source == "" || strings.ContainsRune(parameters.Source, 0) || len(parameters.Source) > 32<<10 || len(parameters.Stdin) > 8<<10 {
+	if err := decodeStrictJSON(raw, &parameters, "sandbox_id", "execution_id", "source", "stdin", "output_paths", "remaining_ns"); err != nil || parameters.RemainingNS < 0 || parameters.Source == "" || strings.ContainsRune(parameters.Source, 0) || len(parameters.Source) > 32<<10 || len(parameters.Stdin) > 8<<10 {
 		return protocolErrorResponse(requestID, ErrorCodeMalformedRequest)
 	}
 	if !validOpaqueIdentifier(parameters.SandboxID) || !validOpaqueIdentifier(parameters.ExecutionID) || !validOutputPaths(parameters.OutputPaths) {
@@ -57,6 +59,9 @@ func (creator *sandboxCreator) execute(operation *controlOperation, parameters e
 		return nil, ErrorCodeSandboxBusy
 	}
 	defer sandbox.execution.Unlock()
+	if slices.Contains(sandbox.acknowledged, parameters.ExecutionID) {
+		return nil, ErrorCodeExecutionExists
+	}
 	reference := executionResultReference{SandboxID: parameters.SandboxID, ExecutionID: parameters.ExecutionID}
 	budget := creator.config.ResourceBudget
 	extractionBytes := budget.Extraction.allowance(parameters.OutputPaths, sandbox.extractedBytes)
@@ -127,11 +132,17 @@ func (creator *sandboxCreator) execute(operation *controlOperation, parameters e
 	if err := sandbox.responses.SetReadDeadline(time.Time{}); err != nil {
 		return nil, ErrorCodeExecutionFailed
 	}
-	executionDeadline := time.Now().Add(creator.config.ResourceBudget.ExecutionTimeout)
+	limit := budget.ExecutionTimeout
+	if parameters.RemainingNS > 0 {
+		limit = min(limit, time.Duration(parameters.RemainingNS))
+	}
+	start := time.Now()
+	executionDeadline := start.Add(limit)
 	if err := sendInitRequest(sandbox.requests, initRequest{Action: "run"}); err != nil {
 		return nil, ErrorCodeExecutionFailed
 	}
 	timedOut, waitErr := waitBudgetedExecution(sandbox, group, before, executionDeadline)
+	elapsed := min(time.Since(start), limit)
 	if err := group.killAndWait(); err != nil {
 		return nil, ErrorCodeExecutionFailed
 	}
@@ -143,6 +154,7 @@ func (creator *sandboxCreator) execute(operation *controlOperation, parameters e
 	if err != nil {
 		return nil, ErrorCodeExecutionFailed
 	}
+	usage.WallNS = elapsed.Nanoseconds()
 	reason := ExecutionExited
 	if usage.OOMEvents != 0 {
 		reason = ExecutionMemoryLimit

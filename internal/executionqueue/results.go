@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/agentrun"
 	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/sandboxsupervisor"
 	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/workercredential"
 	"github.com/jackc/pgx/v5"
@@ -47,6 +48,17 @@ func (s *Store) transition(ctx context.Context, token, id string, generation int
 		return databaseError(ctx)
 	}
 	defer rollback(tx)
+	// Take the Run before the credential and Execution. A blocked report
+	// must not prevent another slot from renewing or a token being revoked.
+	// Standalone queue entries have no Agent Step or Run to update.
+	var run agentrun.Run
+	if result != nil {
+		run, err = agentrun.Scan(tx.QueryRow(ctx, `SELECT `+agentrun.Columns+` FROM control_plane.agent_runs
+            WHERE id=(SELECT run_id FROM control_plane.agent_steps WHERE execution_id=$1) FOR UPDATE`, id))
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return databaseError(ctx)
+		}
+	}
 	worker, err := workercredential.AuthenticateTx(ctx, tx, token)
 	if err != nil {
 		return err
@@ -73,8 +85,11 @@ func (s *Store) transition(ctx context.Context, token, id string, generation int
 	if !worker.ExpiresAt.After(now) {
 		return workercredential.ErrUnauthenticated
 	}
+	if state == "cancelled" {
+		return ErrCancelled
+	}
 	if result == nil {
-		if state != "leased" || released || !expires.After(now) {
+		if state != "leased" || stored != nil || released || !expires.After(now) {
 			return ErrLease
 		}
 		return nil
@@ -82,6 +97,9 @@ func (s *Store) transition(ctx context.Context, token, id string, generation int
 	var e Execution
 	if json.Unmarshal(workload, &e) != nil {
 		return databaseError(ctx)
+	}
+	if wall := result.ResourceUsage.WallNS; wall < 0 || (e.RemainingNS > 0 && (wall == 0 || wall > e.RemainingNS)) {
+		return ErrInvalid
 	}
 	if result.OutputError != "" {
 		if len(e.OutputPaths) == 0 {
@@ -101,7 +119,7 @@ func (s *Store) transition(ctx context.Context, token, id string, generation int
 	if err != nil || int64(len(raw)) > MaximumReportBytes-1024 {
 		return ErrInvalid
 	}
-	if state == "completed" {
+	if stored != nil {
 		// Both requests are decoded into the same typed value and re-encoded,
 		// so whitespace/key order cannot change the immutable result identity.
 		if !bytes.Equal(stored, raw) {
@@ -112,11 +130,30 @@ func (s *Store) transition(ctx context.Context, token, id string, generation int
 	if state != "leased" || released || !expires.After(now) {
 		return ErrLease
 	}
-	tag, err := tx.Exec(ctx, `UPDATE control_plane.executions SET state='completed',result=$4 WHERE id=$1 AND worker_id=$2 AND generation=$3 AND state='leased' AND NOT capacity_released AND lease_expires_at>clock_timestamp() AND $5::timestamptz>clock_timestamp()`, id, worker.ID, generation, raw, worker.ExpiresAt)
+	// A Run-scoped lease keeps the Sandbox alive while the model decides.
+	_, err = tx.Exec(ctx, `UPDATE control_plane.executions
+        SET state=CASE WHEN $3 THEN 'leased' ELSE 'completed' END,result=$2 WHERE id=$1`, id, raw, e.RunScoped)
 	if err != nil {
 		return databaseError(ctx)
 	}
-	if tag.RowsAffected() != 1 {
+	if run.ID != "" {
+		if run.ExecutionID != id || run.FinishedAt != nil {
+			return ErrLease
+		}
+		if err := run.RecordResult(ctx, tx, *result); err != nil {
+			return databaseError(ctx)
+		}
+	}
+	// An event or Step write can block even after the Execution was updated.
+	// Both rows are still locked. Check the original deadlines before making
+	// the result and its charge visible, including a budget-ending result.
+	if tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&now) != nil {
+		return databaseError(ctx)
+	}
+	if !worker.ExpiresAt.After(now) {
+		return workercredential.ErrUnauthenticated
+	}
+	if !expires.After(now) {
 		return ErrLease
 	}
 	if tx.Commit(ctx) != nil {

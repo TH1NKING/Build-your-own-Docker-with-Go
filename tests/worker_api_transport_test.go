@@ -192,6 +192,31 @@ func TestWorkerAPIResponseBodyPreservesCallerCancellation(t *testing.T) {
 	}
 }
 
+func TestWorkerAPIContinuationRequiresBooleanOutcome(t *testing.T) {
+	lease, _ := workerTransportAuthority(t)
+	for _, body := range []string{`{"done":false}`, `{"done":true}`, `{}`, `null`, `{"done":null}`, `{"done":0}`, `{"done":true,"done":false}`, `{"done":false,"extra":1}`} {
+		t.Run(body, func(t *testing.T) {
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(body))
+			}))
+			defer server.Close()
+			client, err := workerapi.NewClient(server.URL, "fixture", server.Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+			next, err := client.Next(t.Context(), lease, "sandbox-transport")
+			if body == `{"done":false}` || body == `{"done":true}` {
+				if err != nil || next.Done != (body == `{"done":true}`) || next.Lease != nil {
+					t.Fatalf("valid continuation: %+v %v", next, err)
+				}
+			} else if err == nil || workerapi.Retryable(err) || next.Lease != nil {
+				t.Fatalf("invalid continuation treated as usable or retryable: %+v %v", next, err)
+			}
+		})
+	}
+}
+
 func workerTransportAuthority(t *testing.T) (workerapi.Lease, []byte) {
 	t.Helper()
 	now := time.Now().UTC()

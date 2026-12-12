@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/executionqueue"
+	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/jsonobject"
 	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/workercredential"
 )
 
@@ -29,7 +30,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if r.URL.Path != "/worker/v1/claim" && r.URL.Path != "/worker/v1/validate" && r.URL.Path != "/worker/v1/complete" && r.URL.Path != "/worker/v1/release" && r.URL.Path != "/worker/v1/capacity" && r.URL.Path != "/worker/v1/configure-capacity" && r.URL.Path != "/worker/v1/bind-sandbox" && r.URL.Path != "/worker/v1/heartbeat" && r.URL.Path != "/worker/v1/recover" && r.URL.Path != "/worker/v1/outstanding" {
+	switch r.URL.Path {
+	case "/worker/v1/claim", "/worker/v1/validate", "/worker/v1/complete", "/worker/v1/release",
+		"/worker/v1/capacity", "/worker/v1/configure-capacity", "/worker/v1/bind-sandbox",
+		"/worker/v1/heartbeat", "/worker/v1/recover", "/worker/v1/next", "/worker/v1/outstanding":
+	default:
 		http.NotFound(w, r)
 		return
 	}
@@ -63,10 +68,20 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(entries)
 		return
 	}
-	if r.URL.Path == "/worker/v1/bind-sandbox" || r.URL.Path == "/worker/v1/heartbeat" || r.URL.Path == "/worker/v1/recover" {
+	if r.URL.Path == "/worker/v1/next" || r.URL.Path == "/worker/v1/bind-sandbox" || r.URL.Path == "/worker/v1/heartbeat" || r.URL.Path == "/worker/v1/recover" {
 		var request sandboxReference
 		if !decode(w, r, &request, 1024) {
 			http.Error(w, "invalid Sandbox binding", http.StatusBadRequest)
+			return
+		}
+		if r.URL.Path == "/worker/v1/next" {
+			next, err := h.queue.Next(ctx, token, request.ExecutionID, request.Generation, request.SandboxID)
+			if err != nil {
+				writeError(w, err)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(next)
 			return
 		}
 		if r.URL.Path == "/worker/v1/heartbeat" || r.URL.Path == "/worker/v1/recover" {
@@ -201,7 +216,7 @@ func decode(w http.ResponseWriter, r *http.Request, value any, limit int64) bool
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	d := json.NewDecoder(r.Body)
 	d.DisallowUnknownFields()
-	err := object(d, func(key string) error {
+	err := jsonobject.Decode(d, func(key string) error {
 		switch request := value.(type) {
 		case *sandboxReference:
 			switch key {
@@ -243,6 +258,8 @@ func writeError(w http.ResponseWriter, err error) {
 		status = http.StatusUnauthorized
 	case errors.Is(err, executionqueue.ErrInvalid):
 		status = http.StatusBadRequest
+	case errors.Is(err, executionqueue.ErrCancelled):
+		status = http.StatusGone
 	case errors.Is(err, executionqueue.ErrLease), errors.Is(err, executionqueue.ErrConflict):
 		status = http.StatusConflict
 	case errors.Is(err, executionqueue.ErrNotFound):

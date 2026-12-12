@@ -10,13 +10,17 @@ import (
 )
 
 var (
-	ErrInvalid  = errors.New("invalid Execution request")
-	ErrConflict = errors.New("Execution conflicts with durable state")
-	ErrNotFound = errors.New("Execution not found")
-	ErrLease    = errors.New("Execution Lease is not current")
+	ErrInvalid   = errors.New("invalid Execution request")
+	ErrConflict  = errors.New("Execution conflicts with durable state")
+	ErrNotFound  = errors.New("Execution not found")
+	ErrLease     = errors.New("Execution Lease is not current")
+	ErrCancelled = errors.New("Agent Run was cancelled")
 )
 
 type Execution struct {
+	RemainingNS int64    `json:"remaining_ns,omitempty"`
+	PreviousID  string   `json:"-"`
+	RunScoped   bool     `json:"run_scoped,omitempty"`
 	ExecutionID string   `json:"execution_id"`
 	AgentRunID  string   `json:"agent_run_id"`
 	Source      string   `json:"source"`
@@ -25,6 +29,8 @@ type Execution struct {
 }
 
 type Lease struct {
+	RemainingNS int64     `json:"remaining_ns,omitempty"`
+	RunScoped   bool      `json:"run_scoped,omitempty"`
 	ExecutionID string    `json:"execution_id"`
 	AgentRunID  string    `json:"agent_run_id"`
 	Generation  int64     `json:"generation"`

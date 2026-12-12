@@ -190,8 +190,8 @@ func (service *server) responseForRequest(operation *controlOperation, request r
 		return service.executePythonResponse(operation, request.RequestID, request.Parameters)
 	case OperationDestroySandbox:
 		return service.destroySandboxResponse(request.RequestID, request.Parameters)
-	case OperationGetExecutionResult:
-		return service.getExecutionResultResponse(request.RequestID, request.Parameters)
+	case OperationGetExecutionResult, OperationAcknowledgeResult:
+		return service.resultResponse(request.RequestID, request.Parameters, request.Operation)
 	case OperationInspectSandbox:
 		return service.inspectSandboxResponse(request.RequestID, request.Parameters)
 	default:

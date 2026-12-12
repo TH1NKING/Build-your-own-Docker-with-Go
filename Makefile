@@ -24,10 +24,17 @@ test-migrations:
 
 test-worker-api:
 	@test -n "$$AGENT_TEST_DATABASE_URL" || { echo 'AGENT_TEST_DATABASE_URL must point to a dedicated test PostgreSQL instance'; exit 1; }
-	go test ./tests -run '^(TestWorkerCredential|TestWorkerAPI|TestAgentctlWorker|TestControlPlane)' -count=1
+	go test ./tests -run '^(TestWorkerCredential|TestWorkerAPI|TestAgentctlWorker|TestControlPlane|TestOperator)' -count=1
 
 test-worker-execution:
 	bash tests/run-worker-execution-linux.sh
+
+.PHONY: agent-demo test-agent-browser
+agent-demo:
+	bash tests/run-worker-execution-linux.sh --agent-demo
+
+test-agent-browser:
+	bash tests/run-worker-execution-linux.sh --agent-browser
 
 build:
 	go build ./...

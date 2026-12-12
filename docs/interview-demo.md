@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | namespace、cgroup v2、OverlayFS、veth/bridge 的类 Docker 运行时 | `make demo SCENARIO=runtime` | `internal/runtimelab/run_linux.go` 是教学运行时；真实验证 PID 1、bridge ping、OverlayFS 写入/恢复、退出码和清理。强化 Sandbox 使用只读 Profile 和禁网策略，不能混称为带网络的 Docker 替代品 |
 | 非特权 Worker / 特权 Supervisor、受限 Unix socket、固定 Profile | `make demo SCENARIO=worker`、`SCENARIO=security` | Worker CLI 以真实非 root 身份运行，使用私有 CA；Supervisor 只接受封闭操作，Workload 无权改预算或策略 |
-| Sandbox / Execution 两级生命周期、Workspace 保留、后代回收后复用 | `make demo SCENARIO=lifecycle` | 相同 Init 和 Workspace 连续执行，超时后独立 Execution cgroup 消失；完整 Agent Loop 的多步调度尚未实现 |
+| Sandbox / Execution 两级生命周期、Workspace 保留、后代回收后复用 | `make demo SCENARIO=lifecycle` | 相同 Init 和 Workspace 连续执行，超时后独立 Execution cgroup 消失；可再用 `make agent-demo` 演示模型驱动的多步调度 |
 | 只读输入、声明输出、SHA-256 | `make demo SCENARIO=files` | CSV 三行合计 25、24 字节结果快照、六种输入修改拒绝、恶意来源创建前拒绝；提取基于目录 FD，无文件下载界面 |
 | 内存、CPU、PID、存储与输出预算 | `make demo SCENARIO=resources` | 实际触发 OOM / PID 额度 / CPU throttling / 存储拒绝 / stdout 截断；不同预算不能相互替代 |
 | PostgreSQL 事务、SKIP LOCKED、Worker 行锁、清理后释放容量 | `make demo SCENARIO=capacity` | 竞争领取唯一归属；容量 2、第三个等待；结果提交仍占名额；清理失败保留预留并停止接单 |
@@ -51,6 +51,10 @@ sudo -v && make demo-doctor
 ```
 
 不要把示例路径原样执行。不能通过预检时先修复 VM；不要忽略报错继续展示。
+
+## 浏览器中的多轮执行
+
+按下节准备专用数据库后运行 `sudo -v && make agent-demo`。打开终端给出的本地地址，提交两组总和不同的整数数组。在第一次工具调用写入文件后刷新，展示第二次调用从 Workspace 读回文件和最终回答。第三个任务演示取消。准备步骤、可观测结果与代码阅读顺序见[多轮演示手册](agent-demo.md)。
 
 ## 准备专用测试 PostgreSQL
 
@@ -146,6 +150,6 @@ sudo -v && make demo SCENARIO=resources
 
 ## 讲解时守住这些边界
 
-这是共享 Linux 内核的原型，未证明任意恶意代码下的生产级安全。Supervisor 的顺序执行已经可复现，当前 Worker 调度仍为每个 Agent Run 一次 Execution；没有完整 Operator Console、上传下载流程或自动 Agent Loop。恢复只覆盖同 Worker 进程仍在、原 Sandbox 尚存活的有界 HTTPS 故障，不是 CRIU、跨节点迁移或 exactly-once 副作用承诺。
+这是共享 Linux 内核的原型，未证明任意恶意代码下的生产级安全。Operator Console 和有界 Agent Loop 已接入同一 Sandbox 的连续执行。文件上传下载与持久制品管理仍待实现。恢复只覆盖同 Worker 进程仍在、原 Sandbox 尚存活的有界 HTTPS 故障，不是 CRIU、跨节点迁移或 exactly-once 副作用承诺。
 
 代码阅读顺序：`CONTEXT.md` → `internal/sandboxsupervisor/protocol.go` → `execution_linux.go` / `extraction_linux.go` → `internal/executionqueue/store.go` / `capacity.go` / `recovery.go` → `internal/worker/worker_linux.go`。更详细的设计取舍见 [T13/T07](learning/t13-t07-sandbox-boundary.md)、[T14](learning/t14-declared-output-extraction.md)、[T27/T31](learning/t27-t31-worker-capacity-recovery.md)。

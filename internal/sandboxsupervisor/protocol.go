@@ -10,6 +10,7 @@ const (
 	OperationExecutePython      = "execute_python"
 	OperationDestroySandbox     = "destroy_sandbox"
 	OperationGetExecutionResult = "get_execution_result"
+	OperationAcknowledgeResult  = "acknowledge_execution_result"
 	OperationInspectSandbox     = "inspect_sandbox"
 )
 
@@ -71,6 +72,7 @@ type InspectSandboxResult struct {
 }
 
 type ExecutePythonRequest struct {
+	RemainingNS int64
 	RequestID   string
 	SandboxID   string
 	ExecutionID string
@@ -98,6 +100,8 @@ type GetExecutionResultResponse struct {
 	Result    *ExecutePythonResult `json:"result"`
 	Error     *ProtocolError       `json:"error"`
 }
+
+type AcknowledgeResultRequest = GetExecutionResultRequest
 
 type ExecutePythonResult struct {
 	ExecutionID     string                  `json:"execution_id"`
@@ -140,6 +144,7 @@ const (
 )
 
 type ExecutionResourceUsage struct {
+	WallNS              int64  `json:"wall_ns,omitempty"`
 	OOMEvents           uint64 `json:"oom_events"`
 	PIDLimitEvents      uint64 `json:"pid_limit_events"`
 	CPUUsec             uint64 `json:"cpu_usec"`

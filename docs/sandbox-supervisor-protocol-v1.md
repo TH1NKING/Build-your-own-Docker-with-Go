@@ -125,8 +125,13 @@ or Execution duration. CPU values must be at least 10 millicores and fit the
 quota conversion. Memory must be positive, swap nonnegative, and both must be
 whole memory pages; PID count must be positive. Invalid budgets fail startup.
 Execution timeout is a positive Go duration (for example `500ms` or `75s`);
-zero and negative durations are rejected. It is trusted startup policy, never
-a Worker request or Workload override.
+zero and negative startup durations are rejected. The trusted Worker may
+forward a positive `remaining_ns` from the Control Plane. The Supervisor
+enforces the smaller of these two durations. Omission or zero uses the
+Supervisor policy. Negative values fail. A Workload cannot set either.
+The immutable result reports `resource_usage.wall_ns` from the monotonic
+clock between releasing the launcher and observing exit or expiry. Waiting
+for a model, acquiring a Sandbox and cleanup are outside that interval.
 Each stdout/stderr budget is a positive byte count up to the v1 safety ceiling of
 8 MiB. Output policy travels only on the private Supervisor-to-Init channel;
 the Init validates the same range before allocating its capture buffers.
@@ -232,7 +237,8 @@ invalid UTF-8, missing required fields, and malformed JSON are rejected.
 ## Request
 
 The closed operation set is `create_sandbox`, `execute_python`,
-`get_execution_result`, and `destroy_sandbox`. Creation:
+`get_execution_result`, `acknowledge_execution_result`, `inspect_sandbox`,
+and `destroy_sandbox`. Creation:
 
 ```json
 {
@@ -376,7 +382,17 @@ leaving the Sandbox alive. These bounds cover retained output and entry count,
 not total process RSS: JSON encoding/decoding and concurrent response delivery
 also use bounded transient memory.
 
-Results survive subsequent Executions and automatic Sandbox teardown, including
+For a Run-scoped Execution, the Worker may explicitly acknowledge a snapshot
+after the Control Plane has committed it. The `acknowledge_execution_result`
+operation accepts the same strict `sandbox_id` and `execution_id` pair as
+`get_execution_result` and returns that pair. It releases the local result
+slot and byte reservation, without resetting the cumulative extraction
+budget. An acknowledged snapshot is no longer available for local reads.
+Its ID remains reserved on the live Sandbox to prevent replay. Repeating
+the acknowledgement is harmless. At most 64 acknowledged IDs are retained
+per Sandbox, above the Agent Run limit of eight.
+
+Unacknowledged results survive subsequent Executions and automatic Sandbox teardown, including
 Init loss. Successful explicit `destroy_sandbox` releases that Sandbox's result
 slots even if its processes were already gone. Failed cleanup retains results
 for inspection and retry. Supervisor exit loses this local temporary store;

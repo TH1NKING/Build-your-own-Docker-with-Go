@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/jsonobject"
 	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/sandboxsupervisor"
 )
 
@@ -115,7 +116,7 @@ func (c *Client) Outstanding(ctx context.Context) ([]OutstandingExecution, error
 			return nil, errors.New("Worker API returned invalid outstanding identity")
 		}
 		switch entry.State {
-		case "leased", "recovering", "worker_lost", "completed":
+		case "leased", "recovering", "worker_lost", "completed", "cancelled":
 		default:
 			return nil, errors.New("Worker API returned invalid outstanding state")
 		}
@@ -124,6 +125,23 @@ func (c *Client) Outstanding(ctx context.Context) ([]OutstandingExecution, error
 }
 func (c *Client) Heartbeat(ctx context.Context, lease Lease, sandboxID string) (Authority, error) {
 	return c.authority(ctx, "/worker/v1/heartbeat", lease, sandboxID)
+}
+func (c *Client) Next(ctx context.Context, lease Lease, sandboxID string) (Continuation, error) {
+	// Only an explicit false means a healthy wait. A missing, ambiguous or
+	// null outcome must never reset the Worker's communication budget.
+	var reply struct {
+		Done  *bool  `json:"done"`
+		Lease *Lease `json:"lease"`
+	}
+	status, err := c.post(ctx, "/worker/v1/next", sandboxReference{lease.ExecutionID, lease.Generation, sandboxID}, &reply, "done", "lease")
+	if err != nil {
+		return Continuation{}, err
+	}
+	l := reply.Lease
+	if status != http.StatusOK || reply.Done == nil || l != nil && (*reply.Done || !l.RunScoped || l.AgentRunID != lease.AgentRunID || l.ExecutionID == "" || l.ExecutionID == lease.ExecutionID || l.Generation <= 0 || l.ExpiresAt.IsZero() || l.Source == "") {
+		return Continuation{}, errors.New("invalid Sandbox continuation")
+	}
+	return Continuation{Done: *reply.Done, Lease: l}, nil
 }
 func (c *Client) Recover(ctx context.Context, lease Lease, sandboxID string) (Authority, error) {
 	return c.authority(ctx, "/worker/v1/recover", lease, sandboxID)
@@ -143,7 +161,7 @@ func (c *Client) Complete(ctx context.Context, lease Lease, result sandboxsuperv
 	_, err := c.post(ctx, "/worker/v1/complete", completeRequest{lease.ExecutionID, lease.Generation, result}, nil)
 	return err
 }
-func (c *Client) post(ctx context.Context, route string, value, target any) (int, error) {
+func (c *Client) post(ctx context.Context, route string, value, target any, fields ...string) (int, error) {
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return 0, errors.New("cannot encode Worker request")
@@ -176,37 +194,38 @@ func (c *Client) post(ctx context.Context, route string, value, target any) (int
 	if target == nil {
 		return 0, errors.New("Worker API returned an unexpected acknowledgement status")
 	}
-	if target != nil {
-		// Read one byte beyond the public envelope limit before decoding. A
-		// LimitReader's synthetic EOF must never turn an oversized response
-		// into a retryable truncated transport response.
-		const maximumResponseBytes = 64 << 10
-		body, readErr := io.ReadAll(io.LimitReader(response.Body, maximumResponseBytes+1))
-		if ctx.Err() != nil {
-			return 0, ctx.Err()
+	// Read one byte beyond the public envelope limit before decoding. A
+	// LimitReader's synthetic EOF must never turn an oversized response
+	// into a retryable truncated transport response.
+	const maximumResponseBytes = 64 << 10
+	body, readErr := io.ReadAll(io.LimitReader(response.Body, maximumResponseBytes+1))
+	if ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	if len(body) > maximumResponseBytes {
+		return 0, errors.New("Worker API response exceeded its envelope limit")
+	}
+	if readErr != nil {
+		var networkError net.Error
+		if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) || errors.As(readErr, &networkError) {
+			return 0, ErrTransport
 		}
-		if len(body) > maximumResponseBytes {
-			return 0, errors.New("Worker API response exceeded its envelope limit")
+		return 0, errors.New("cannot read Worker API response")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(target); err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return 0, ErrTransport
 		}
-		if readErr != nil {
-			var networkError net.Error
-			if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) || errors.As(readErr, &networkError) {
-				return 0, ErrTransport
-			}
-			return 0, errors.New("cannot read Worker API response")
+		return 0, errors.New("invalid Worker API response")
+	}
+	if len(fields) > 0 {
+		if jsonobject.Validate(body, fields...) != nil {
+			return 0, errors.New("invalid Worker API response fields")
 		}
-		decoder := json.NewDecoder(bytes.NewReader(body))
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(target); err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return 0, ErrTransport
-			}
-			return 0, errors.New("invalid Worker API response")
-		}
-		var extra any
-		if decoder.Decode(&extra) != io.EOF {
-			return 0, errors.New("invalid Worker API response trailing content")
-		}
+	} else if decoder.Decode(new(any)) != io.EOF {
+		return 0, errors.New("invalid Worker API response trailing content")
 	}
 	return response.StatusCode, nil
 }

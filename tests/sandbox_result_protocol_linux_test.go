@@ -35,6 +35,8 @@ func TestSandboxSupervisorResultReadAcceptsOnlyStrictReferences(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			payload := []byte(`{"schema":"sandbox-supervisor-request/v1","request_id":"read","operation":"get_execution_result","parameters":` + test.parameters + `}`)
 			assertSandboxSupervisorErrorCode(t, exchangeSandboxSupervisorMessage(t, fixture.socketPath, payload), "malformed_request")
+			ack := strings.Replace(string(payload), "get_execution_result", "acknowledge_execution_result", 1)
+			assertSandboxSupervisorErrorCode(t, exchangeSandboxSupervisorMessage(t, fixture.socketPath, []byte(ack)), "malformed_request")
 		})
 	}
 	for _, field := range []string{"sandbox_id", "execution_id"} {
@@ -49,6 +51,8 @@ func TestSandboxSupervisorResultReadAcceptsOnlyStrictReferences(t *testing.T) {
 					t.Fatal(err)
 				}
 				assertSandboxSupervisorErrorCode(t, exchangeSandboxSupervisorMessage(t, fixture.socketPath, payload), "invalid_reference")
+				ack := strings.Replace(string(payload), "get_execution_result", "acknowledge_execution_result", 1)
+				assertSandboxSupervisorErrorCode(t, exchangeSandboxSupervisorMessage(t, fixture.socketPath, []byte(ack)), "invalid_reference")
 			})
 		}
 	}

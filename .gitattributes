@@ -14,3 +14,6 @@ go.sum text eol=lf
 Makefile text eol=lf
 LICENSE text eol=lf
 *.sql text eol=lf
+*.html text eol=lf
+*.js text eol=lf
+*.css text eol=lf

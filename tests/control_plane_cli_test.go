@@ -29,6 +29,7 @@ func TestControlPlaneCLIRejectsUnsafeConfiguration(t *testing.T) {
 	}{
 		{[]string{"--listen", "0.0.0.0:8443"}, "loopback"},
 		{[]string{"--listen", "localhost:8443"}, "loopback"},
+		{[]string{"--operator-listen", "0.0.0.0:8080"}, "loopback"},
 		{nil, "--tls-cert and --tls-key are required"},
 		{[]string{"--unknown=synthetic-cp-secret"}, "invalid Control Plane options"},
 	} {

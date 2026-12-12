@@ -31,11 +31,9 @@ for mode in normal capacity recovery expiry all acceptance; do
       echo "Required contract does not exist: $required_test" >&2; exit 1;
     }
     printf '%s\n' "--- PASS: $required_test (0.01s)" >> "$temporary/complete.log"
-    if [[ "$required_test" == TestWorkerExecutionRecoversTheSameSandboxAfterHTTPSDisconnection ]]; then
-      for scenario in during_execution pending_result pending_result_blackhole; do
-        printf '    --- PASS: %s/%s (0.01s)\n' "$required_test" "$scenario" >> "$temporary/complete.log"
-      done
-    fi
+    while read -r scenario; do
+      printf '    --- PASS: %s/%s (0.01s)\n' "$required_test" "$scenario" >> "$temporary/complete.log"
+    done < <(worker_required_cases "$required_test")
   done
   [[ ! TestUnrelated =~ $selector ]] || { echo 'Selector included unrelated tests' >&2; exit 1; }
   echo PASS >> "$temporary/complete.log"
@@ -59,6 +57,12 @@ for mode in normal capacity recovery expiry all acceptance; do
   if [[ "$mode" == recovery || "$mode" == all || "$mode" == acceptance ]]; then
     grep -v '/pending_result_blackhole ' "$temporary/complete.log" > "$temporary/stale.log"
     expect_rejected "$temporary/stale.log" "${required_tests[@]}"
+  fi
+  if [[ "$mode" == acceptance ]]; then
+    for missing in lost delayed silent invalid outage stall incomplete long-backoff wait-and-retry separate-outages reconnect lost-transfer cancel-after-transfer unreachable-after-transfer 56 57 64; do
+      grep -v "/$missing " "$temporary/complete.log" > "$temporary/stale.log"
+      expect_rejected "$temporary/stale.log" "${required_tests[@]}"
+    done
   fi
 done
 

@@ -48,7 +48,7 @@ func (s *Store) ConfigureCapacity(ctx context.Context, token string, capacity in
 		return databaseError(ctx)
 	}
 	defer rollback(tx)
-	worker, err := workercredential.AuthenticateTx(ctx, tx, token)
+	worker, err := workercredential.LockCapacity(ctx, tx, token)
 	if err != nil {
 		return err
 	}

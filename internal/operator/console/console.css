@@ -1,0 +1,73 @@
+* { box-sizing: border-box }
+:root {
+  color-scheme: light;
+  font: 15px/1.65 system-ui, "Microsoft YaHei", sans-serif;
+  color: #1b302f;
+  --muted: #607273;
+  --line: #dce5e1;
+  --green: #096554;
+}
+body { margin: 0; display: grid; grid-template-columns: 252px 1fr; height: 100dvh }
+aside, main { min-width: 0; min-height: 0; display: flex; flex-direction: column }
+aside { padding: 24px 16px; background: #f2f6f4; border-right: 1px solid var(--line) }
+.brand { display: flex; align-items: center; gap: 10px; margin: 0 4px 30px; font-size: 17px; font-weight: 700; letter-spacing: -.4px }
+.mark { background: #123e38; color: #b9fca7; font: bold 21px/32px monospace; width: 32px; text-align: center; border-radius: 9px }
+h1, h2 { margin: 0; font-size: 16px }
+h2 { font-size: 12px; margin: 28px 10px 8px; color: var(--muted) }
+button, textarea { font: inherit; color: inherit }
+button, a { cursor: pointer; border: none; border-radius: 9px; padding: 9px 14px; transition: background .15s }
+button { font-weight: 600; background: var(--green); color: white }
+button:hover { background: #074c41 }
+button:disabled { opacity: .5; cursor: default }
+nav { flex: 1; overflow: auto }
+a, h1 { white-space: nowrap; text-overflow: ellipsis; overflow: hidden }
+a { display: block; text-decoration: none; color: #314948; margin: 2px 0; font-size: 14px }
+a:hover { background: #e5ede9 }
+a[aria-current] { color: #065745; background: #d7e9e1; font-weight: 600 }
+small { color: var(--muted); font-size: 12px }
+aside small { padding: 12px 10px 0 }
+header, .controls, .meta { display: flex; align-items: center; justify-content: space-between; gap: 12px }
+header { border-bottom: 1px solid var(--line); padding: 18px clamp(20px, 4vw, 54px) }
+#status { flex: none; color: var(--green); border-radius: 20px; background: #ecf7ee; font-size: 13px; padding: 4px 12px }
+#status[data-busy] { color: #82501c; background: #fef3da }
+#thread { flex: 1; overflow: auto; padding: 28px max(20px, (100% - 790px) / 2) }
+.welcome { margin-top: 14vh; font-size: 26px; font-weight: 600; letter-spacing: -.8px }
+.welcome + p { color: var(--muted); margin-top: 6px }
+article { overflow-wrap: anywhere; padding: 16px 20px; margin-bottom: 10px; border-radius: 14px }
+article.user { background: #f2f6f4 }
+article.assistant { border-left: 3px solid #73b4a1; border-radius: 0; margin: 14px 0 30px }
+.meta { font-size: 13px; color: var(--green); font-weight: 600 }
+.meta small { font-weight: 400 }
+.content, .preview { white-space: pre-wrap; margin-top: 6px }
+.preview { color: var(--muted); overflow-wrap: anywhere }
+details { margin: 4px 0 18px; padding: 6px 20px; color: var(--muted); font-size: 13px }
+summary { cursor: pointer; width: fit-content }
+summary:hover { color: var(--green) }
+ol { padding: 0 0 0 18px; margin-bottom: 4px }
+li { padding: 4px 0; overflow-wrap: anywhere }
+li::marker { color: #75978e }
+pre { background: #183332; color: #e3f5ee; font: 13px/1.6 ui-monospace, monospace; border-radius: 9px; padding: 12px 14px; overflow: auto; max-height: 270px; margin: 5px 0 }
+footer { width: min(790px, 100% - 40px); margin: 0 auto 24px }
+pre.stdout, pre.stderr { white-space: pre-wrap; padding: 8px 12px; background: #edf5ef; color: #174c41 }
+pre.stderr { color: #842b1b; background: #fff2ed }
+#notice { margin: 0 0 8px; color: #9f352b; font-size: 13px }
+form { border: 1px solid #bbcfc9; box-shadow: 0 4px 18px #193f3310; border-radius: 16px; padding: 14px 16px }
+form:focus-within { border-color: #518e7d }
+label { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden }
+textarea { width: 100%; resize: vertical; max-height: 28vh; min-height: 52px; outline: none; border: 0; padding: 0; background: transparent }
+.controls button { padding: 7px 20px; font-size: 14px }
+#cancel { background: #9e3a2f }
+@media (max-width: 720px) {
+  body { grid-template-columns: 1fr; grid-template-rows: auto 1fr }
+  aside { display: grid; grid-template-columns: 1fr auto; gap: 8px; padding: 12px 16px 6px; border: 0 }
+  .brand { margin: 0; font-size: 15px }
+  #new { padding: 6px 10px; font-size: 13px }
+  h2, aside small { display: none }
+  nav { grid-column: span 2; display: flex; gap: 4px }
+  a { flex: none; max-width: 160px; padding: 5px 10px }
+  header { padding: 12px 18px }
+  footer { margin-bottom: 14px; width: calc(100% - 24px) }
+  #thread { padding: 14px }
+  article, details { padding: 10px 12px }
+  .welcome { font-size: 22px; margin-top: 6vh }
+}

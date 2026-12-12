@@ -74,36 +74,30 @@ func databaseError(ctx context.Context) error {
 
 var reference = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
-func validExecution(e Execution) bool {
+func ValidReference(id string) bool { return reference.MatchString(id) }
+
+func EnqueueTx(ctx context.Context, tx pgx.Tx, e Execution) error {
 	if !reference.MatchString(e.ExecutionID) || !reference.MatchString(e.AgentRunID) || len(e.Source) == 0 || len(e.Source) > 32<<10 || strings.ContainsRune(e.Source, 0) || len(e.Stdin) > 8<<10 || len(e.OutputPaths) > 16 {
-		return false
+		return ErrInvalid
 	}
 	seen := make(map[string]bool)
 	for _, p := range e.OutputPaths {
-		if p == "" || len(p) > 1024 || p == "." || strings.HasPrefix(p, "/") || path.Clean(p) != p || strings.ContainsAny(p, "\\\x00") || p == ".." || strings.HasPrefix(p, "../") || seen[p] {
-			return false
+		if p == "" || len(p) > 1024 || p == "." || strings.HasPrefix(p, "/") || (len(p) > 1 && p[1] == ':') || path.Clean(p) != p || strings.ContainsAny(p, "\\\x00") || p == ".." || strings.HasPrefix(p, "../") || seen[p] {
+			return ErrInvalid
 		}
 		seen[p] = true
 	}
 	// Respect the Supervisor's existing 64 KiB request envelope ceiling even
 	// when JSON escaping expands Python, stdin, or declared paths.
 	raw, err := json.Marshal(e)
-	return err == nil && len(raw) <= 60<<10
-}
-
-// Enqueue is the trusted setup/dispatch boundary for future Tool Call admission.
-// It is deliberately not exposed on the Worker HTTP listener.
-func (s *Store) Enqueue(ctx context.Context, e Execution) error {
-	if !validExecution(e) {
+	if err != nil || len(raw) > 60<<10 {
 		return ErrInvalid
 	}
-	raw, _ := json.Marshal(e)
-	conn, err := s.connect(ctx)
-	if err != nil {
-		return err
+	if e.PreviousID == "" {
+		_, err = tx.Exec(ctx, `INSERT INTO control_plane.executions(id,agent_run_id,workload) VALUES($1,$2,$3)`, e.ExecutionID, e.AgentRunID, raw)
+	} else {
+		_, err = tx.Exec(ctx, `INSERT INTO control_plane.executions(id,agent_run_id,workload,previous_id) VALUES($1,$2,$3,$4)`, e.ExecutionID, e.AgentRunID, raw, e.PreviousID)
 	}
-	defer closeConnection(conn)
-	_, err = conn.Exec(ctx, `INSERT INTO control_plane.executions(id,agent_run_id,workload) VALUES($1,$2,$3)`, e.ExecutionID, e.AgentRunID, raw)
 	if err != nil {
 		var pgerr *pgconn.PgError
 		if errors.As(err, &pgerr) && pgerr.Code == "23505" {
@@ -112,6 +106,15 @@ func (s *Store) Enqueue(ctx context.Context, e Execution) error {
 		return databaseError(ctx)
 	}
 	return nil
+}
+
+func (s *Store) Enqueue(ctx context.Context, e Execution) error {
+	conn, err := s.connect(ctx)
+	if err != nil {
+		return err
+	}
+	defer closeConnection(conn)
+	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error { return EnqueueTx(ctx, tx, e) })
 }
 
 // Claim holds the authenticated Worker row until its Execution transition
@@ -127,7 +130,7 @@ func (s *Store) Claim(ctx context.Context, token string) (*Lease, error) {
 		return nil, databaseError(ctx)
 	}
 	defer rollback(tx)
-	worker, err := workercredential.AuthenticateTx(ctx, tx, token)
+	worker, err := workercredential.LockCapacity(ctx, tx, token)
 	if err != nil {
 		return nil, err
 	}
@@ -141,7 +144,7 @@ func (s *Store) Claim(ctx context.Context, token string) (*Lease, error) {
 		return nil, nil
 	}
 	var id string
-	err = tx.QueryRow(ctx, `SELECT id FROM control_plane.executions WHERE state='queued' ORDER BY queued_order FOR UPDATE SKIP LOCKED LIMIT 1`).Scan(&id)
+	err = tx.QueryRow(ctx, `SELECT id FROM control_plane.executions WHERE state='queued' AND previous_id IS NULL ORDER BY queued_order FOR UPDATE SKIP LOCKED LIMIT 1`).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -157,19 +160,15 @@ func (s *Store) Claim(ctx context.Context, token string) (*Lease, error) {
 	if err != nil {
 		return nil, databaseError(ctx)
 	}
-	var e Execution
-	if json.Unmarshal(raw, &e) != nil {
+	work, err := leaseFor(raw)
+	if err != nil {
 		return nil, databaseError(ctx)
 	}
-	lease.ExecutionID = e.ExecutionID
-	lease.AgentRunID = e.AgentRunID
-	lease.Source = e.Source
-	lease.Stdin = e.Stdin
-	lease.OutputPaths = e.OutputPaths
+	work.Generation, work.ExpiresAt = lease.Generation, lease.ExpiresAt
 	if err := tx.Commit(ctx); err != nil {
 		return nil, databaseError(ctx)
 	}
-	return &lease, nil
+	return &work, nil
 }
 
 // Get exposes domain outcomes to the trusted Control Plane. Database deadlines
@@ -182,7 +181,7 @@ func (s *Store) Get(ctx context.Context, id string) (Record, error) {
 	}
 	defer closeConnection(conn)
 	var workload, result []byte
-	err = conn.QueryRow(ctx, `SELECT workload,CASE WHEN state IN ('leased','recovering') AND recovery_until<=clock_timestamp() THEN 'worker_lost' WHEN state='leased' AND lease_expires_at<=clock_timestamp() THEN 'recovering' ELSE state END,COALESCE(worker_id,''),generation,lease_expires_at,result,recovery_until,sandbox_id,cleanup_unknown FROM control_plane.executions WHERE id=$1`, id).Scan(&workload, &r.State, &r.WorkerID, &r.Generation, &r.ExpiresAt, &result, &r.RecoveryUntil, &r.SandboxID, &r.CleanupUnknown)
+	err = conn.QueryRow(ctx, `SELECT workload,effective_state,COALESCE(worker_id,''),generation,lease_expires_at,result,recovery_until,sandbox_id,cleanup_unknown FROM control_plane.execution_status WHERE id=$1`, id).Scan(&workload, &r.State, &r.WorkerID, &r.Generation, &r.ExpiresAt, &result, &r.RecoveryUntil, &r.SandboxID, &r.CleanupUnknown)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ErrNotFound
 	}

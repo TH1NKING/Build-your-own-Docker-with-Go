@@ -1,8 +1,23 @@
 # Build Your Own Docker with Go
 
-这个仓库包含两层实现：Runtime Lab 用 Go 与 Shell 展示 Linux 容器原语；Agent Sandbox 原型在此基础上提供受限 Python 执行、文件与资源边界，以及 PostgreSQL 队列、Worker 容量和有界断连恢复。当前不是生产级容器运行时或完整 Agent 平台，具体实现与验证边界见下文。
+这个仓库保留了用 Go 与 Shell 学习 Linux 容器原语的 Runtime Lab，并提供单人自托管的 Agent 执行原型。浏览器可以提交任务、查看执行进度、刷新恢复和取消。Control Plane 持久化会话和模型决策，非特权 Worker 通过 HTTPS 领取任务，在同一 Run 的 Sandbox 中顺序执行多段 Python。
 
 > **安全边界：** Runtime Lab 会以 root 权限操作 namespace、OverlayFS、cgroup 和宿主机网络。只应在专用 Linux 虚拟机或其他可丢弃环境中运行；不要用它执行不受信任的代码。
+
+## 从浏览器运行多轮 Agent
+
+在专用 Linux 虚拟机中准备 PostgreSQL 17 测试实例并设置 `AGENT_TEST_DATABASE_URL`，然后运行以下命令。首次准备需要网络，演示使用本地模型模拟器，无需模型 API Key。
+
+```bash
+python3 tests/prepare-profile-sources.py
+sudo -v && make agent-demo
+```
+
+打开 `AGENT_CONSOLE_URL`，提交 JSON 整数数组。第一段 Python 从 stdin 写入文件，第二段重新打开文件求和。可以在两段之间刷新浏览器，完成后展开记录查看工具源码和执行结果。完整环境、常驻服务和验收步骤见[多轮演示手册](docs/agent-demo.md)。
+
+刷新时，控制台会核对用户消息和对应的 Run，防止漏掉另一标签页刚提交的任务。中断的模型预览不会写入历史。可在同一台 Linux 验收机运行 `make test-agent-browser` 检查双标签页恢复、断线续传和取消。
+
+每个会话同时只允许一个未结束的 Run，不同会话可并发。默认两个 Sandbox 槽位，满载时保留已生成的调用。每个 Run 最多 8 次工具调用和 12 次模型请求，默认累计执行预算 10 分钟。Python 错误可返回模型修正。当前未接入附件授权、制品下载与滚动历史摘要，部署和隔离边界见手册。
 
 ## 面试演示
 
@@ -20,7 +35,7 @@
 - `cmd/profile-bundle`：构建和 root-owned 安装 `python-data-v1` Profile Bundle 的公开工具。
 - `cmd/sandboxd`：Linux 上的特权 Sandbox Supervisor 入口；仅开放受限本地协议，不接受通用宿主机命令或路径。
 - `cmd/agentctl`：Control Plane 运维入口，提供 PostgreSQL 迁移、只读版本检查和 Worker 凭据管理。
-- `cmd/control-plane`：提供 Worker HTTPS API，启动前检查数据库和迁移就绪。
+- `cmd/control-plane`：独立提供 Worker HTTPS API 和可选的本地 Operator Console，启动前检查数据库和迁移就绪。
 - `cmd/worker`：非特权 Linux Worker，领取 Execution、调用本地 Supervisor 并幂等上报结果。
 - `profiles/python-data-v1`：锁定的 Runtime Profile 输入与候选 System Call Policy。
 - `docs/adr` 与 `CONTEXT.md`：目标系统的架构决策和上下文文档。
@@ -99,7 +114,7 @@ T22–T24 已接通 Worker 身份、PostgreSQL Execution 队列和单次沙箱�
 
 T27 增加默认 2 个 Sandbox 的 Worker 容量：领取与预留在同一事务中完成，结果提交后仍占名额，直到 Supervisor 确认清理成功才释放。T31 增加创建前的 Sandbox 绑定、心跳续期和同 Worker 的有界恢复；HTTPS 暂时断连时保留原 Sandbox 和本地执行连接，恢复前检查 Init 与 Sandbox 存活。窗口到期后以 `worker_lost` 结束，不自动重派或重跑不确定的 Workload。实现、取舍、故障演示与代码阅读顺序见 [T27/T31 学习笔记](docs/learning/t27-t31-worker-capacity-recovery.md)。
 
-`make test-worker-api` 验证真实 PostgreSQL 上的凭据、容量竞争、不可变结果和恢复状态；`make test-worker-execution` 验证真实 Linux、TLS、Supervisor 和 Python，包括两并发一等待、清理失败保留占用、原 Sandbox 断连恢复、恢复超时、私有 CA、非 root Worker 与二进制输出。两者均要求专用 `AGENT_TEST_DATABASE_URL`，Linux 入口拒绝跳过或缺少必需用例。当前每个 Agent Run 只有一次 Execution，Control Plane 入口只监听 loopback；多步复用、完整 Operator 流程和公网部署仍由后续 ticket 完成。[Worker API 合同](docs/worker-api-v1.md)说明配置和失败语义，[T22–T24 学习笔记](docs/learning/t22-t24-worker-execution.md)保留前一阶段的事务、租约和幂等设计。
+`make test-worker-api` 验证真实 PostgreSQL 上的凭据、容量竞争、不可变结果和恢复状态；`make test-worker-execution` 验证真实 Linux、TLS、Supervisor 和 Python，包括两并发一等待、清理失败保留占用、原 Sandbox 断连恢复、恢复超时、私有 CA、非 root Worker 与二进制输出。两者均要求专用 `AGENT_TEST_DATABASE_URL`，Linux 入口拒绝跳过或缺少必需用例。联合验收还覆盖多轮文件复用、报错修正、预算耗尽、跨会话并发、取消和重启恢复。`make test-agent-browser` 使用真实 Chrome。Control Plane 的两个入口均限 loopback。[Worker API 合同](docs/worker-api-v1.md)说明配置和失败语义，[T22–T24 学习笔记](docs/learning/t22-t24-worker-execution.md)保留前一阶段的事务、租约和幂等设计。
 
 ## 使用 Go Runtime Lab
 

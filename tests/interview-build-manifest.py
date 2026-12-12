@@ -29,7 +29,7 @@ def sources(root):
     paths = [root / name for name in ("go.mod", "go.sum", "Makefile")]
     for directory in ("cmd", "internal", "tests", "profiles", "with_Go", "with_shell"):
         paths.extend(p for p in (root / directory).rglob("*")
-                     if p.is_file() and p.suffix in (".go", ".sh", ".py", ".json", ".sql"))
+                     if p.is_file() and p.suffix in (".go", ".sh", ".py", ".json", ".sql", ".css", ".js", ".html"))
     return {p.relative_to(root).as_posix(): digest(p) for p in sorted(paths)}
 
 

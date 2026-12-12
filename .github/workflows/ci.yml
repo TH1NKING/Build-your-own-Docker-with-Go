@@ -41,6 +41,12 @@ jobs:
       - name: Verify Worker credentials, leases, and immutable reports
         run: make test-worker-api
 
+      - name: Check provider streaming, concurrent submission and cancellation for data races
+        env:
+          GOFLAGS: -race
+          GORACE: halt_on_error=1
+        run: go test ./tests -run '^(TestModelAdapter|TestOperator)' -count=1
+
   runtime-lab:
     name: Runtime Lab
     runs-on: ubuntu-latest
@@ -119,6 +125,14 @@ jobs:
       - name: Prepare the interview binaries and manifest
         shell: bash
         run: PROFILE_BUNDLE_SOURCE_CACHE="$RUNNER_TEMP/profile-sources" make demo-prepare
+
+      - name: Drive two multi-step Runs and cancellation through real Chrome
+        shell: bash
+        run: |
+          set -euo pipefail
+          google-chrome --version
+          chromedriver --version
+          SANDBOX_TEST_BIN_DIR="$(cat .cache/interview-builds/current)" make test-agent-browser
 
       - name: Verify Runtime Lab, T15 Sandbox and T24 Worker with the prepared build
         shell: bash
