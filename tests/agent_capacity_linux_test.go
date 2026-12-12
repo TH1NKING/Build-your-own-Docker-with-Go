@@ -204,25 +204,54 @@ func TestWorkerExecutionAgentWaitsForResultSpace(t *testing.T) {
 	checkRejected("overflow", sandboxsupervisor.ErrorCodeResultCapacity)
 	lab.startWorker()
 	c := createConversation(t, lab.api)
-	run := submitMessage(t, c, "[4,9,-6]")
-	waitForState(t, lab.api, run.ID, "executing")
-	// Wait for renewal while capacity is exhausted. A stopped Worker or
-	// a failed Run cannot satisfy this condition.
-	until := time.Now().Add(5 * time.Second)
-	var first time.Time
-	for {
-		entries, err := lab.worker.Outstanding(ctx)
-		if err != nil || len(entries) != 1 || entries[0].Lease.AgentRunID != run.ID || time.Now().After(until) {
-			t.Fatalf("lost reservation: %+v %v", entries, err)
+	waitWhileFull := func(run observedRun) {
+		t.Helper()
+		waitForState(t, lab.api, run.ID, "executing")
+		// Wait for renewal while capacity is exhausted. A stopped Worker or
+		// a failed Run cannot satisfy this condition.
+		until := time.Now().Add(5 * time.Second)
+		var first time.Time
+		for {
+			entries, err := lab.worker.Outstanding(ctx)
+			if err != nil || len(entries) != 1 || entries[0].Lease.AgentRunID != run.ID || time.Now().After(until) {
+				t.Fatalf("lost reservation: %+v %v", entries, err)
+			}
+			if first.IsZero() {
+				first = entries[0].Lease.ExpiresAt
+			}
+			if entries[0].Lease.ExpiresAt.After(first.Add(350 * time.Millisecond)) {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
 		}
-		if first.IsZero() {
-			first = entries[0].Lease.ExpiresAt
+	}
+	// Cancelling a waiter must not charge a Workload or evict the
+	// unacknowledged snapshots belonging to the other Sandbox.
+	cancelled := submitMessage(t, c, "[12,8]")
+	waitWhileFull(cancelled)
+	var endCancel observedRun
+	operatorRequest(t, "POST", lab.api+"/runs/"+cancelled.ID+"/cancel", "{}", 200, &endCancel)
+	if endCancel.State != "cancelled" || endCancel.ExecutionNS != 0 {
+		t.Fatalf("cancelled waiter: %+v", endCancel)
+	}
+	for _, e := range readEvents(t, lab.api, cancelled.ID, 0, "") {
+		if e.Type == "result" {
+			t.Fatal("executed while the result pool was full")
 		}
-		if entries[0].Lease.ExpiresAt.After(first.Add(350 * time.Millisecond)) {
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		capacity, err := lab.worker.Capacity(ctx)
+		if err != nil || time.Now().After(deadline) {
+			t.Fatalf("cancelled waiter retained a slot: %+v %v", capacity, err)
+		}
+		if capacity.Occupied == 0 {
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
+	checkRejected("still-full", sandboxsupervisor.ErrorCodeResultCapacity)
+	run := submitMessage(t, c, "[4,9,-6]")
+	waitWhileFull(run)
 	for range 2 {
 		if err := lab.local.AcknowledgeResult(ctx, sandboxsupervisor.AcknowledgeResultRequest{RequestID: "ack", SandboxID: "holder", ExecutionID: "held-0"}); err != nil {
 			t.Fatal(err)

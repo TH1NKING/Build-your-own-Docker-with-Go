@@ -268,6 +268,89 @@ func TestOperatorRenewAfterLockWait(t *testing.T) {
 	}
 }
 
+func (p *reviewPlane) requestCancel(t *testing.T, run string) <-chan observedRun {
+	t.Helper()
+	cancelled := make(chan observedRun, 1)
+	go func() {
+		var r observedRun
+		resp, err := http.Post(p.api+"/runs/"+run+"/cancel", "application/json", strings.NewReader("{}"))
+		if err == nil {
+			defer resp.Body.Close()
+			err = json.NewDecoder(resp.Body).Decode(&r)
+		}
+		if err != nil {
+			t.Error(err)
+		}
+		cancelled <- r
+	}()
+	return cancelled
+}
+
+// Hold the first writer inside its event INSERT. The other transaction
+// contends for the same Run. Neither order can leave a partial charge.
+func TestOperatorContendedReportAndCancel(t *testing.T) {
+	for _, first := range []string{"report", "cancel"} {
+		t.Run(first, func(t *testing.T) {
+			p := reviewServer(t, modelsim.Handler(func(modelsim.Request) modelsim.Reply { return reviewCall() }))
+			_, l := p.claim(t)
+			waitForState(t, p.api, l.AgentRunID, "executing")
+			p.stopLoop()
+			tx := p.block(t, "LOCK TABLE control_plane.agent_run_events IN SHARE MODE")
+			report := make(chan error, 1)
+			var cancelled <-chan observedRun
+			send := func() { report <- p.worker.Complete(t.Context(), l, reviewResult(l)) }
+			if first == "report" {
+				go send()
+			} else {
+				cancelled = p.requestCancel(t, l.AgentRunID)
+			}
+			waitForLock(t, tx)
+			if first == "report" {
+				cancelled = p.requestCancel(t, l.AgentRunID)
+			} else {
+				go send()
+			}
+			for deadline := time.Now().Add(3 * time.Second); ; {
+				var waiting bool
+				err := tx.QueryRow(t.Context(), `SELECT EXISTS (SELECT FROM pg_locks a JOIN pg_locks b
+				    ON a.pid=ANY(pg_blocking_pids(b.pid)) WHERE NOT a.granted AND NOT b.granted
+				    AND pg_backend_pid()=ANY(pg_blocking_pids(a.pid)))`).Scan(&waiting)
+				if err != nil || time.Now().After(deadline) {
+					t.Fatalf("missing second writer: %v", err)
+				}
+				if waiting {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			unblock(t, tx)
+			end, err := <-cancelled, <-report
+			want := 0
+			if first == "report" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				p.report(t, l)
+				want = 1
+			} else {
+				requireWorkerStatus(t, err, http.StatusGone)
+			}
+			results, finished := 0, 0
+			for _, e := range readEvents(t, p.api, l.AgentRunID, 0, "") {
+				if e.Type == "result" {
+					results++
+				}
+				if e.Type == "finished" {
+					finished++
+				}
+			}
+			if end.State != "cancelled" || end.ExecutionNS != int64(want)*37000000 || results != want || finished != 1 {
+				t.Fatalf("end=%+v results=%d finished=%d", end, results, finished)
+			}
+		})
+	}
+}
+
 func TestOperatorPublishAfterLockWait(t *testing.T) {
 	for _, tc := range []struct{ action, table string }{
 		{"answer", "messages"}, {"tool", "agent_steps"}, {"cancel", "agent_run_events"}, {"hold", "messages"},
@@ -300,20 +383,9 @@ func TestOperatorPublishAfterLockWait(t *testing.T) {
 				t.Fatal("missing second decision")
 			}
 			tx := p.block(t, "LOCK TABLE control_plane."+tc.table+" IN SHARE MODE")
-			cancelled := make(chan observedRun, 1)
+			var cancelled <-chan observedRun
 			if tc.action == "cancel" {
-				go func() {
-					var r observedRun
-					resp, err := http.Post(p.api+"/runs/"+l.AgentRunID+"/cancel", "application/json", strings.NewReader("{}"))
-					if err == nil {
-						defer resp.Body.Close()
-						err = json.NewDecoder(resp.Body).Decode(&r)
-					}
-					if err != nil {
-						t.Error(err)
-					}
-					cancelled <- r
-				}()
+				cancelled = p.requestCancel(t, l.AgentRunID)
 			} else {
 				close(reply)
 			}

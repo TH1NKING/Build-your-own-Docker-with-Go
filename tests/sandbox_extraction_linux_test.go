@@ -119,6 +119,17 @@ print('prepared')`)
 			if result.ExitCode != 0 || result.Stdout != "completed\n" || result.OutputError != test.code || len(result.Outputs) != test.count {
 				t.Fatalf("budget outcome changed Execution or published a partial batch: %+v", result)
 			}
+			// Reclaiming the local copy must never replenish this Sandbox's
+			// cumulative extraction allowance, even on a repeated ACK.
+			if test.count > 0 {
+				local := sandboxsupervisor.NewClient(fixture.socketPath)
+				ref := sandboxsupervisor.AcknowledgeResultRequest{RequestID: "ack", SandboxID: sandboxID, ExecutionID: test.name}
+				for range 2 {
+					if err := local.AcknowledgeResult(t.Context(), ref); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
 		})
 	}
 }

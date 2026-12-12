@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -212,12 +213,40 @@ open('blob.bin', 'wb').write(bytes([0, 1, 2, 255, 0]))`, nil, "blob.bin")
 	t.Logf("DEMO normal: NUL stdout/stderr preserved; declared blob.bin retained %d binary bytes with verified SHA-256", output.Size)
 }
 
+func TestWorkerExecutionLongIDs(t *testing.T) {
+	fixture, identity := installedSandboxExecutionFixture(t)
+	t.Cleanup(startSandboxSupervisor(t, fixture, "--subuid-start", "200000", "--subgid-start", "300000", "--subid-count", "65536", "--cgroup-root", os.Getenv("SANDBOX_CGROUP_ROOT")))
+	for _, size := range []int{56, 57, 64} {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			id := strings.Repeat("e", size)
+			api, read := workerExecutionWithID(t, id, "print("+strconv.Itoa(size)+")", nil)
+			node, err := worker.New(worker.Config{API: api, SupervisorSocket: fixture.socketPath, ProfileIdentity: identity})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if claimed, err := node.RunOnce(t.Context()); err != nil || !claimed {
+				t.Fatalf("claimed=%v err=%v", claimed, err)
+			}
+			r := read()
+			if r.ExecutionID != id || r.ExitCode != 0 || r.Stdout != strconv.Itoa(size)+"\n" {
+				t.Fatalf("result for %d bytes: %+v", size, r)
+			}
+			assertNoResourceCgroups(t)
+		})
+	}
+}
+
 func workerExecutionControlPlane(t *testing.T, source string, intercept func(http.Handler) http.Handler, outputPaths ...string) (*workerapi.Client, func() sandboxsupervisor.ExecutePythonResult) {
+	t.Helper()
+	return workerExecutionWithID(t, "execution-one", source, intercept, outputPaths...)
+}
+
+func workerExecutionWithID(t *testing.T, id, source string, intercept func(http.Handler) http.Handler, outputPaths ...string) (*workerapi.Client, func() sandboxsupervisor.ExecutePythonResult) {
 	t.Helper()
 	queue, credentials := workerQueueFixture(t, time.Minute)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if err := queue.Enqueue(ctx, executionqueue.Execution{ExecutionID: "execution-one", AgentRunID: "run-one", Source: source, OutputPaths: outputPaths}); err != nil {
+	if err := queue.Enqueue(ctx, executionqueue.Execution{ExecutionID: id, AgentRunID: "run-one", Source: source, OutputPaths: outputPaths}); err != nil {
 		t.Fatal(err)
 	}
 	issued, err := credentials.Provision(ctx, "worker-one", time.Now().Add(time.Hour))
@@ -237,7 +266,7 @@ func workerExecutionControlPlane(t *testing.T, source string, intercept func(htt
 	return client, func() sandboxsupervisor.ExecutePythonResult {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		record, err := queue.Get(ctx, "execution-one")
+		record, err := queue.Get(ctx, id)
 		if err != nil || record.Result == nil {
 			t.Fatalf("read accepted Execution Result: %+v, %v", record, err)
 		}
