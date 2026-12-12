@@ -3,6 +3,7 @@ package workerapi
 import (
 	"encoding/json"
 	"errors"
+	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/jsonobject"
 	"io"
 	"net/http"
 
@@ -17,7 +18,7 @@ func decodeComplete(w http.ResponseWriter, r *http.Request, value *completeReque
 	r.Body = http.MaxBytesReader(w, r.Body, executionqueue.MaximumReportBytes)
 	d := json.NewDecoder(r.Body)
 	d.DisallowUnknownFields()
-	err := object(d, func(key string) error {
+	err := jsonobject.Decode(d, func(key string) error {
 		switch key {
 		case "execution_id":
 			return d.Decode(&value.ExecutionID)
@@ -36,35 +37,8 @@ func decodeComplete(w http.ResponseWriter, r *http.Request, value *completeReque
 	return d.Decode(&extra) == io.EOF
 }
 
-func object(d *json.Decoder, field func(string) error) error {
-	token, err := d.Token()
-	if err != nil || token != json.Delim('{') {
-		return executionqueue.ErrInvalid
-	}
-	seen := map[string]bool{}
-	for d.More() {
-		token, err := d.Token()
-		if err != nil {
-			return err
-		}
-		key, ok := token.(string)
-		if !ok || seen[key] {
-			return executionqueue.ErrInvalid
-		}
-		seen[key] = true
-		if err := field(key); err != nil {
-			return err
-		}
-	}
-	token, err = d.Token()
-	if err != nil || token != json.Delim('}') {
-		return executionqueue.ErrInvalid
-	}
-	return nil
-}
-
 func decodeResult(d *json.Decoder, r *sandboxsupervisor.ExecutePythonResult) error {
-	return object(d, func(key string) error {
+	return jsonobject.Decode(d, func(key string) error {
 		switch key {
 		case "execution_id":
 			return d.Decode(&r.ExecutionID)
@@ -121,7 +95,7 @@ func decodeOutputs(d *json.Decoder, outputs *[]sandboxsupervisor.ExtractedOutput
 			return executionqueue.ErrInvalid
 		}
 		var out sandboxsupervisor.ExtractedOutput
-		err := object(d, func(key string) error {
+		err := jsonobject.Decode(d, func(key string) error {
 			switch key {
 			case "path":
 				return boundedText(d, &out.Path, 1024)

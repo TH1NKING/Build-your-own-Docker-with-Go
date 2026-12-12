@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/jsonobject"
 	"io"
 	"net/http"
 	"strings"
@@ -201,7 +202,7 @@ func decode(w http.ResponseWriter, r *http.Request, value any, limit int64) bool
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	d := json.NewDecoder(r.Body)
 	d.DisallowUnknownFields()
-	err := object(d, func(key string) error {
+	err := jsonobject.Decode(d, func(key string) error {
 		switch request := value.(type) {
 		case *sandboxReference:
 			switch key {

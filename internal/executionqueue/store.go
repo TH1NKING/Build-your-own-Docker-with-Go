@@ -74,13 +74,15 @@ func databaseError(ctx context.Context) error {
 
 var reference = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
-func validExecution(e Execution) bool {
+func ValidReference(id string) bool { return reference.MatchString(id) }
+
+func ValidExecution(e Execution) bool {
 	if !reference.MatchString(e.ExecutionID) || !reference.MatchString(e.AgentRunID) || len(e.Source) == 0 || len(e.Source) > 32<<10 || strings.ContainsRune(e.Source, 0) || len(e.Stdin) > 8<<10 || len(e.OutputPaths) > 16 {
 		return false
 	}
 	seen := make(map[string]bool)
 	for _, p := range e.OutputPaths {
-		if p == "" || len(p) > 1024 || p == "." || strings.HasPrefix(p, "/") || path.Clean(p) != p || strings.ContainsAny(p, "\\\x00") || p == ".." || strings.HasPrefix(p, "../") || seen[p] {
+		if p == "" || len(p) > 1024 || p == "." || strings.HasPrefix(p, "/") || (len(p) > 1 && p[1] == ':') || path.Clean(p) != p || strings.ContainsAny(p, "\\\x00") || p == ".." || strings.HasPrefix(p, "../") || seen[p] {
 			return false
 		}
 		seen[p] = true
@@ -94,7 +96,7 @@ func validExecution(e Execution) bool {
 // Enqueue is the trusted setup/dispatch boundary for future Tool Call admission.
 // It is deliberately not exposed on the Worker HTTP listener.
 func (s *Store) Enqueue(ctx context.Context, e Execution) error {
-	if !validExecution(e) {
+	if !ValidExecution(e) {
 		return ErrInvalid
 	}
 	raw, _ := json.Marshal(e)
