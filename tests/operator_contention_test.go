@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -356,6 +357,53 @@ func TestOperatorContendedReportAndCancel(t *testing.T) {
 				t.Fatalf("end=%+v results=%d finished=%d", end, results, finished)
 			}
 		})
+	}
+}
+
+func TestOperatorLostWhilePreviewIsBlocked(t *testing.T) {
+	ready, send, stopped := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var requests atomic.Int32
+	p := reviewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			modelsim.Handler(func(modelsim.Request) modelsim.Reply { return reviewCall() }).ServeHTTP(w, r)
+			return
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		close(ready)
+		select {
+		case <-send:
+		case <-t.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"role":"assistant","content":"preview"}}]}`+"\n\n")
+		_ = http.NewResponseController(w).Flush()
+		select {
+		case <-r.Context().Done():
+			close(stopped)
+		case <-t.Context().Done():
+		}
+	}))
+	_, l := p.claim(t)
+	p.report(t, l)
+	select {
+	case <-ready:
+	case <-time.After(4 * time.Second):
+		t.Fatal("missing streaming request")
+	}
+	tx := p.block(t, "LOCK TABLE control_plane.agent_run_events IN SHARE MODE")
+	close(send)
+	waitForLock(t, tx)
+	p.waitReservation(t, "worker_lost")
+	unblock(t, tx)
+	end := waitForState(t, p.api, l.AgentRunID, "failed")
+	if end.Reason != "worker_lost" {
+		t.Fatal(end)
+	}
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("terminal Run left the provider transport open")
 	}
 }
 

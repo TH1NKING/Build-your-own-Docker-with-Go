@@ -167,7 +167,8 @@ func (s *Server) messagesForDecision(ctx context.Context, r Run) ([]model.Messag
 // A delayed response or callback cannot write past a later attempt or a
 // terminal transition. The same row lock orders event IDs with state changes.
 func (s *Server) duringAttempt(ctx context.Context, r Run, apply func(pgx.Tx, bool) error) error {
-	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+	var lost bool
+	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		var paused bool
 		err := tx.QueryRow(ctx, `SELECT state='recovering' FROM control_plane.agent_runs WHERE id=$1
             AND attempts=$2 AND COALESCE(resume_state,state)='model' FOR UPDATE`, r.ID, r.Attempts).Scan(&paused)
@@ -177,7 +178,7 @@ func (s *Server) duringAttempt(ctx context.Context, r Run, apply func(pgx.Tx, bo
 		if err != nil {
 			return err
 		}
-		_, err = withReservation(ctx, tx, r, func(tx pgx.Tx, recovering bool) error {
+		lost, err = withReservation(ctx, tx, r, func(tx pgx.Tx, recovering bool) error {
 			if recovering && !paused {
 				if err := pauseModel(ctx, tx, r); err != nil {
 					return err
@@ -187,6 +188,12 @@ func (s *Server) duringAttempt(ctx context.Context, r Run, apply func(pgx.Tx, bo
 		})
 		return err
 	})
+	// A preview callback can be the first writer to observe Worker loss.
+	// Only stop the provider once the terminal outcome is committed.
+	if err == nil && lost {
+		s.stopRequest(r.ID)
+	}
+	return err
 }
 
 func (s *Server) decide(ctx context.Context, r Run) error {
