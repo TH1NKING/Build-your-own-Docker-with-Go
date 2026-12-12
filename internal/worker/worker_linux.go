@@ -117,8 +117,7 @@ func (node *Node) runSlot(ctx context.Context) error {
 	}
 }
 
-// RunOnce claims at most one Execution. The initial tracer uses a fresh Sandbox
-// per Agent Run; multi-Execution Sandbox residency belongs to the Agent Loop.
+// RunOnce reserves one slot until the Run ends and cleanup is acknowledged.
 func (node *Node) RunOnce(ctx context.Context) (claimed bool, returnedErr error) {
 	select {
 	case node.slots <- struct{}{}:
@@ -144,7 +143,7 @@ func (node *Node) RunOnce(ctx context.Context) (claimed bool, returnedErr error)
 	}
 	claimed = true
 	node.mu.Lock()
-	node.active[lease.ExecutionID] = struct{}{}
+	node.active[lease.AgentRunID] = struct{}{}
 	node.mu.Unlock()
 	var sandboxID string
 	// A claimed slot remains occupied until local cleanup AND its durable
@@ -158,7 +157,7 @@ func (node *Node) RunOnce(ctx context.Context) (claimed bool, returnedErr error)
 			returnedErr = errors.Join(returnedErr, cleanupErr)
 		}
 		node.mu.Lock()
-		delete(node.active, lease.ExecutionID)
+		delete(node.active, lease.AgentRunID)
 		node.mu.Unlock()
 	}()
 	if err := node.config.API.Validate(ctx, *lease); err != nil {
@@ -169,34 +168,48 @@ func (node *Node) RunOnce(ctx context.Context) (claimed bool, returnedErr error)
 		return true, errors.New("generate private Sandbox identity")
 	}
 	sandboxID = "sandbox-" + hex.EncodeToString(random)
-	monitor, err := node.maintainLease(ctx, *lease, sandboxID)
+	first := true
+	for {
+		next, err := node.runStep(ctx, *lease, sandboxID, first)
+		if err != nil || next == nil {
+			return true, err
+		}
+		lease = next
+		first = false
+	}
+}
+
+func (node *Node) runStep(ctx context.Context, lease workerapi.Lease, sandboxID string, first bool) (next *workerapi.Lease, returnedErr error) {
+	monitor, err := node.maintainLease(ctx, lease, sandboxID)
 	if err != nil {
-		return true, err
+		return nil, err
 	}
 	defer func() { returnedErr = errors.Join(returnedErr, monitor.stop()) }()
 	leaseCtx := monitor.ctx
-	created, err := node.supervisor.CreateSandbox(leaseCtx, sandboxsupervisor.CreateSandboxRequest{RequestID: "create-" + sandboxID, SandboxID: sandboxID, ProfileIdentity: node.config.ProfileIdentity})
-	if err != nil {
-		return true, fmt.Errorf("create Worker Sandbox: %w", err)
+	if first {
+		created, err := node.supervisor.CreateSandbox(leaseCtx, sandboxsupervisor.CreateSandboxRequest{RequestID: "create-" + sandboxID, SandboxID: sandboxID, ProfileIdentity: node.config.ProfileIdentity})
+		if err != nil {
+			return nil, fmt.Errorf("create Worker Sandbox: %w", err)
+		}
+		if created.Error != nil {
+			return nil, fmt.Errorf("create Worker Sandbox rejected: %s", created.Error.Code)
+		}
 	}
-	if created.Error != nil {
-		return true, fmt.Errorf("create Worker Sandbox rejected: %s", created.Error.Code)
-	}
-	if err := node.waitForAuthority(leaseCtx, *lease); err != nil {
-		return true, err
+	if err := node.waitForAuthority(leaseCtx, lease); err != nil {
+		return nil, err
 	}
 	response, executionErr := node.supervisor.ExecutePython(leaseCtx, sandboxsupervisor.ExecutePythonRequest{
-		RequestID: "execute-" + sandboxID, SandboxID: sandboxID, ExecutionID: lease.ExecutionID,
+		RequestID: "execute-" + lease.ExecutionID, SandboxID: sandboxID, ExecutionID: lease.ExecutionID,
 		Source: lease.Source, Stdin: lease.Stdin, OutputPaths: lease.OutputPaths,
 	})
 	result := response.Result
 	if executionErr != nil || (response.Error != nil && response.Error.Code == sandboxsupervisor.ErrorCodeExecutionExists) {
-		return true, errors.Join(ErrExecutionUncertain, executionErr)
+		return nil, errors.Join(ErrExecutionUncertain, executionErr)
 	} else if response.Error != nil {
-		return true, fmt.Errorf("Supervisor Execution rejected: %s", response.Error.Code)
+		return nil, fmt.Errorf("Supervisor Execution rejected: %s", response.Error.Code)
 	}
 	if result == nil || result.ExecutionID != lease.ExecutionID {
-		return true, ErrExecutionUncertain
+		return nil, ErrExecutionUncertain
 	}
 	// Client decoding owns these bytes. Keep the exact immutable snapshot until
 	// acknowledgement; neither retries nor cleanup synthesize another result.
@@ -206,22 +219,43 @@ func (node *Node) RunOnce(ctx context.Context) (claimed bool, returnedErr error)
 	for {
 		started := time.Now()
 		reportCtx, cancelReport := context.WithTimeout(leaseCtx, remaining)
-		err := node.config.API.Complete(reportCtx, *lease, *result)
+		err := node.config.API.Complete(reportCtx, lease, *result)
 		cancelReport()
 		if reportUnavailable(err) {
 			monitor.reportUnavailable()
 		}
 		if err == nil {
-			return true, nil
+			if lease.RunScoped {
+				return node.waitNext(monitor, lease, sandboxID)
+			}
+			return nil, nil
 		} else if !workerapi.Retryable(err) && !(isLeaseConflict(err) && !monitor.completed.Load()) && !(errors.Is(err, context.DeadlineExceeded) && monitor.disconnected.Load()) {
-			return true, fmt.Errorf("report immutable Execution Result: %w", err)
+			return nil, fmt.Errorf("report immutable Execution Result: %w", err)
 		}
 		if err := pause(leaseCtx, node.config.RetryInterval); err != nil {
-			return true, fmt.Errorf("report immutable Execution Result: %w", err)
+			return nil, fmt.Errorf("report immutable Execution Result: %w", err)
 		}
 		remaining -= monitor.reportingTime(started)
 		if remaining <= 0 {
-			return true, errors.New("immutable Execution Result reporting budget exhausted")
+			return nil, errors.New("immutable Execution Result reporting budget exhausted")
+		}
+	}
+}
+
+// While the Control Plane is deciding, the same heartbeat and recovery
+// watchdog preserve authority over this Sandbox. No other slot polls it.
+func (node *Node) waitNext(m *leaseMonitor, lease workerapi.Lease, sandboxID string) (*workerapi.Lease, error) {
+	for {
+		next, err := node.config.API.Next(m.ctx, lease, sandboxID)
+		if err == nil {
+			if next.Done || next.Lease != nil {
+				return next.Lease, nil
+			}
+		} else if !workerapi.Retryable(err) && !isLeaseConflict(err) {
+			return nil, err
+		}
+		if err := pause(m.ctx, node.config.RetryInterval); err != nil {
+			return nil, err
 		}
 	}
 }

@@ -93,7 +93,11 @@ func EnqueueTx(ctx context.Context, tx pgx.Tx, e Execution) error {
 	if err != nil || len(raw) > 60<<10 {
 		return ErrInvalid
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO control_plane.executions(id,agent_run_id,workload) VALUES($1,$2,$3)`, e.ExecutionID, e.AgentRunID, raw)
+	if e.PreviousID == "" {
+		_, err = tx.Exec(ctx, `INSERT INTO control_plane.executions(id,agent_run_id,workload) VALUES($1,$2,$3)`, e.ExecutionID, e.AgentRunID, raw)
+	} else {
+		_, err = tx.Exec(ctx, `INSERT INTO control_plane.executions(id,agent_run_id,workload,previous_id) VALUES($1,$2,$3,$4)`, e.ExecutionID, e.AgentRunID, raw, e.PreviousID)
+	}
 	if err != nil {
 		var pgerr *pgconn.PgError
 		if errors.As(err, &pgerr) && pgerr.Code == "23505" {
@@ -140,7 +144,7 @@ func (s *Store) Claim(ctx context.Context, token string) (*Lease, error) {
 		return nil, nil
 	}
 	var id string
-	err = tx.QueryRow(ctx, `SELECT id FROM control_plane.executions WHERE state='queued' ORDER BY queued_order FOR UPDATE SKIP LOCKED LIMIT 1`).Scan(&id)
+	err = tx.QueryRow(ctx, `SELECT id FROM control_plane.executions WHERE state='queued' AND previous_id IS NULL ORDER BY queued_order FOR UPDATE SKIP LOCKED LIMIT 1`).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -156,19 +160,15 @@ func (s *Store) Claim(ctx context.Context, token string) (*Lease, error) {
 	if err != nil {
 		return nil, databaseError(ctx)
 	}
-	var e Execution
-	if json.Unmarshal(raw, &e) != nil {
+	work, err := leaseFor(raw)
+	if err != nil {
 		return nil, databaseError(ctx)
 	}
-	lease.ExecutionID = e.ExecutionID
-	lease.AgentRunID = e.AgentRunID
-	lease.Source = e.Source
-	lease.Stdin = e.Stdin
-	lease.OutputPaths = e.OutputPaths
+	work.Generation, work.ExpiresAt = lease.Generation, lease.ExpiresAt
 	if err := tx.Commit(ctx); err != nil {
 		return nil, databaseError(ctx)
 	}
-	return &lease, nil
+	return &work, nil
 }
 
 // Get exposes domain outcomes to the trusted Control Plane. Database deadlines

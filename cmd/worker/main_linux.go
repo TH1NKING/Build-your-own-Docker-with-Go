@@ -42,7 +42,7 @@ func run(arguments []string) error {
 	flags.DurationVar(&config.RetryInterval, "retry-interval", 250*time.Millisecond, "delay between result-report or long-poll retries")
 	flags.DurationVar(&config.ReportTimeout, "report-timeout", 30*time.Second, "maximum time to acknowledge one immutable Execution Result")
 	flags.DurationVar(&config.CleanupTimeout, "cleanup-timeout", 10*time.Second, "independent deadline for Supervisor cleanup")
-	flags.BoolVar(&once, "once", false, "claim and process at most one Execution, then exit")
+	flags.BoolVar(&once, "once", false, "claim and process at most one Agent Run, then exit")
 	if err := flags.Parse(arguments); err != nil {
 		return err
 	}

@@ -231,11 +231,11 @@ func (node *Node) reconcileTerminals(ctx context.Context) error {
 			node.mu.Unlock()
 			return err
 		}
-		if entry.State != "completed" && entry.State != "worker_lost" {
+		if entry.State != "completed" && entry.State != "worker_lost" && entry.State != "cancelled" {
 			continue
 		}
 		node.mu.Lock()
-		_, owned := node.active[entry.Lease.ExecutionID]
+		_, owned := node.active[entry.Lease.AgentRunID]
 		node.mu.Unlock()
 		if owned {
 			continue

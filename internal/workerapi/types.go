@@ -9,6 +9,7 @@ import (
 )
 
 type Lease = executionqueue.Lease
+type Continuation = executionqueue.Continuation
 type Capacity = executionqueue.Capacity
 type Authority = executionqueue.Authority
 type OutstandingExecution = executionqueue.OutstandingExecution

@@ -115,7 +115,7 @@ func (c *Client) Outstanding(ctx context.Context) ([]OutstandingExecution, error
 			return nil, errors.New("Worker API returned invalid outstanding identity")
 		}
 		switch entry.State {
-		case "leased", "recovering", "worker_lost", "completed":
+		case "leased", "recovering", "worker_lost", "completed", "cancelled":
 		default:
 			return nil, errors.New("Worker API returned invalid outstanding state")
 		}
@@ -124,6 +124,18 @@ func (c *Client) Outstanding(ctx context.Context) ([]OutstandingExecution, error
 }
 func (c *Client) Heartbeat(ctx context.Context, lease Lease, sandboxID string) (Authority, error) {
 	return c.authority(ctx, "/worker/v1/heartbeat", lease, sandboxID)
+}
+func (c *Client) Next(ctx context.Context, lease Lease, sandboxID string) (Continuation, error) {
+	var next Continuation
+	status, err := c.post(ctx, "/worker/v1/next", sandboxReference{lease.ExecutionID, lease.Generation, sandboxID}, &next)
+	if err != nil {
+		return next, err
+	}
+	l := next.Lease
+	if status != 200 || l != nil && (next.Done || !l.RunScoped || l.AgentRunID != lease.AgentRunID || l.ExecutionID == "" || l.ExecutionID == lease.ExecutionID || l.Generation <= 0 || l.ExpiresAt.IsZero() || l.Source == "") {
+		return Continuation{}, errors.New("invalid Sandbox continuation")
+	}
+	return next, nil
 }
 func (c *Client) Recover(ctx context.Context, lease Lease, sandboxID string) (Authority, error) {
 	return c.authority(ctx, "/worker/v1/recover", lease, sandboxID)

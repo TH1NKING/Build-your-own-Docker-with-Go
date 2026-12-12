@@ -74,7 +74,7 @@ func (s *Store) transition(ctx context.Context, token, id string, generation int
 		return workercredential.ErrUnauthenticated
 	}
 	if result == nil {
-		if state != "leased" || released || !expires.After(now) {
+		if state != "leased" || stored != nil || released || !expires.After(now) {
 			return ErrLease
 		}
 		return nil
@@ -101,7 +101,7 @@ func (s *Store) transition(ctx context.Context, token, id string, generation int
 	if err != nil || int64(len(raw)) > MaximumReportBytes-1024 {
 		return ErrInvalid
 	}
-	if state == "completed" {
+	if stored != nil {
 		// Both requests are decoded into the same typed value and re-encoded,
 		// so whitespace/key order cannot change the immutable result identity.
 		if !bytes.Equal(stored, raw) {
@@ -112,7 +112,8 @@ func (s *Store) transition(ctx context.Context, token, id string, generation int
 	if state != "leased" || released || !expires.After(now) {
 		return ErrLease
 	}
-	tag, err := tx.Exec(ctx, `UPDATE control_plane.executions SET state='completed',result=$4 WHERE id=$1 AND worker_id=$2 AND generation=$3 AND state='leased' AND NOT capacity_released AND lease_expires_at>clock_timestamp() AND $5::timestamptz>clock_timestamp()`, id, worker.ID, generation, raw, worker.ExpiresAt)
+	// A Run-scoped lease keeps the Sandbox alive while the model decides.
+	tag, err := tx.Exec(ctx, `UPDATE control_plane.executions SET state=CASE WHEN $6 THEN 'leased' ELSE 'completed' END,result=$4 WHERE id=$1 AND worker_id=$2 AND generation=$3 AND state='leased' AND NOT capacity_released AND lease_expires_at>clock_timestamp() AND $5::timestamptz>clock_timestamp()`, id, worker.ID, generation, raw, worker.ExpiresAt, e.RunScoped)
 	if err != nil {
 		return databaseError(ctx)
 	}

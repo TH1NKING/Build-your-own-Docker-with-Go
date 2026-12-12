@@ -30,7 +30,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if r.URL.Path != "/worker/v1/claim" && r.URL.Path != "/worker/v1/validate" && r.URL.Path != "/worker/v1/complete" && r.URL.Path != "/worker/v1/release" && r.URL.Path != "/worker/v1/capacity" && r.URL.Path != "/worker/v1/configure-capacity" && r.URL.Path != "/worker/v1/bind-sandbox" && r.URL.Path != "/worker/v1/heartbeat" && r.URL.Path != "/worker/v1/recover" && r.URL.Path != "/worker/v1/outstanding" {
+	switch r.URL.Path {
+	case "/worker/v1/claim", "/worker/v1/validate", "/worker/v1/complete", "/worker/v1/release",
+		"/worker/v1/capacity", "/worker/v1/configure-capacity", "/worker/v1/bind-sandbox",
+		"/worker/v1/heartbeat", "/worker/v1/recover", "/worker/v1/next", "/worker/v1/outstanding":
+	default:
 		http.NotFound(w, r)
 		return
 	}
@@ -64,10 +68,20 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(entries)
 		return
 	}
-	if r.URL.Path == "/worker/v1/bind-sandbox" || r.URL.Path == "/worker/v1/heartbeat" || r.URL.Path == "/worker/v1/recover" {
+	if r.URL.Path == "/worker/v1/next" || r.URL.Path == "/worker/v1/bind-sandbox" || r.URL.Path == "/worker/v1/heartbeat" || r.URL.Path == "/worker/v1/recover" {
 		var request sandboxReference
 		if !decode(w, r, &request, 1024) {
 			http.Error(w, "invalid Sandbox binding", http.StatusBadRequest)
+			return
+		}
+		if r.URL.Path == "/worker/v1/next" {
+			next, err := h.queue.Next(ctx, token, request.ExecutionID, request.Generation, request.SandboxID)
+			if err != nil {
+				writeError(w, err)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(next)
 			return
 		}
 		if r.URL.Path == "/worker/v1/heartbeat" || r.URL.Path == "/worker/v1/recover" {

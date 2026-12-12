@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/executionqueue"
 	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/model"
 	"github.com/jackc/pgx/v5"
 )
@@ -49,10 +50,9 @@ func (s *Server) advance(ctx context.Context) (Run, error) {
 		r, err := readRun(tx.QueryRow(ctx, `SELECT `+runColumns+` FROM control_plane.agent_runs
             WHERE finished_at IS NULL AND (
               (state IN ('pending','model') AND next_attempt_at<=clock_timestamp()) OR
-              (state IN ('waiting','executing','recovering') AND EXISTS (
-                SELECT 1 FROM control_plane.executions e WHERE e.id=agent_runs.execution_id
-                AND CASE e.state WHEN 'queued' THEN 'waiting' WHEN 'leased' THEN 'executing'
-                     ELSE e.state END <> agent_runs.state)))
+              EXISTS (SELECT 1 FROM control_plane.run_executions e WHERE e.id=agent_runs.execution_id
+                AND (e.progress='worker_lost' OR (agent_runs.state IN ('waiting','executing','recovering')
+                     AND e.progress<>agent_runs.state))))
             ORDER BY next_attempt_at,input_id LIMIT 1 FOR UPDATE SKIP LOCKED`))
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
@@ -62,6 +62,15 @@ func (s *Server) advance(ctx context.Context) (Run, error) {
 		}
 		if r.State != "pending" && r.State != "model" {
 			return r.observe(ctx, tx)
+		}
+		if r.ExecutionID != "" {
+			var lost bool
+			if err := tx.QueryRow(ctx, `SELECT state='worker_lost' FROM control_plane.executions WHERE id=$1`, r.ExecutionID).Scan(&lost); err != nil {
+				return err
+			}
+			if lost {
+				return r.finish(ctx, tx, "failed", "worker_lost")
+			}
 		}
 		if r.Attempts >= 12 || r.DecisionAttempts >= 3 {
 			return r.finish(ctx, tx, "failed", "model_attempt_limit")
@@ -184,6 +193,9 @@ func (s *Server) decide(ctx context.Context, r Run) error {
 }
 
 func (r Run) finish(ctx context.Context, tx pgx.Tx, state, reason string) error {
+	if err := executionqueue.FinishRunTx(ctx, tx, r.ID); err != nil {
+		return err
+	}
 	r.State, r.Reason = state, reason
 	_, err := tx.Exec(ctx, `UPDATE control_plane.agent_runs SET state=$2,reason=$3,answer_id=$4,finished_at=clock_timestamp() WHERE id=$1`, r.ID, state, reason, r.AnswerID)
 	if err != nil {

@@ -14,9 +14,10 @@ import (
 
 // The decision, queue entry and visible progress commit or roll back together.
 func (r Run) dispatch(ctx context.Context, tx pgx.Tx, reply model.Message) error {
-	if r.ToolCalls >= 1 {
+	if r.ToolCalls >= 8 {
 		return r.finish(ctx, tx, "failed", "tool_call_limit")
 	}
+	previous := r.ExecutionID
 	r.ToolCalls++
 	r.ExecutionID = fmt.Sprintf("exec-%s-%d", r.ID, r.ToolCalls)
 	e, inputs, err := python(reply.ToolCalls[0], r.ID, r.ExecutionID)
@@ -26,6 +27,7 @@ func (r Run) dispatch(ctx context.Context, tx pgx.Tx, reply model.Message) error
 	if len(inputs) > 0 {
 		return r.finish(ctx, tx, "failed", "attachments_unavailable")
 	}
+	e.RunScoped, e.PreviousID = true, previous
 	if err = executionqueue.EnqueueTx(ctx, tx, e); errors.Is(err, executionqueue.ErrInvalid) {
 		return r.finish(ctx, tx, "failed", "invalid_tool_call")
 	} else if err != nil {
@@ -56,16 +58,16 @@ func (r Run) dispatch(ctx context.Context, tx pgx.Tx, reply model.Message) error
 func (r Run) observe(ctx context.Context, tx pgx.Tx) error {
 	var state string
 	var raw []byte
-	err := tx.QueryRow(ctx, `SELECT state,result FROM control_plane.executions WHERE id=$1`, r.ExecutionID).Scan(&state, &raw)
+	err := tx.QueryRow(ctx, `SELECT progress,result FROM control_plane.run_executions WHERE id=$1`, r.ExecutionID).Scan(&state, &raw)
 	if err != nil {
 		return err
 	}
 	if state == "worker_lost" {
 		return r.finish(ctx, tx, "failed", "worker_lost")
 	}
-	next := "executing"
-	if state == "recovering" {
-		next = "recovering"
+	next := state
+	if state == "completed" {
+		next = "executing"
 	}
 	if next != r.State {
 		r.State = next
