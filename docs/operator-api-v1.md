@@ -26,16 +26,40 @@ A missing Conversation returns 404. Times are RFC 3339 timestamps.
 | GET /conversations/{id}/runs | | 200 array in submission order |
 | GET /runs/{id} | | 200 Run with current state, attempts, optional reason and answer_id |
 | GET /runs/{id}/events | | 200 SSE ordered by increasing event id |
+| POST /runs/{id}/cancel | `{}` | 200 Run with the committed terminal state |
 
 The Message and Run commit together. A concurrent submission to the same
 Conversation returns 409 with `conversation_busy` and writes nothing.
-A pending Run advances to `model`, then `succeeded` with a complete assistant
-Message or `failed` with a reason. Each model attempt has a 90 s deadline.
+A Run starts `pending` and advances to `model`. A valid Tool Call puts the
+Run in `waiting` until the Worker claims it. `executing` and `recovering`
+distinguish normal processing from a missed heartbeat. Once a result is
+available the next model decision receives the paired call and tool response.
+Successful completion (`succeeded`) publishes the assistant Message.
+`failed` carries a reason such as `worker_lost`, `tool_call_limit`,
+`execution_time_limit`, `model_attempt_limit` or `invalid_tool_call`.
+Cancellation ends a nonterminal Run as `cancelled` and withdraws unclaimed
+work. Repeating cancellation returns the existing outcome. The Worker keeps
+its capacity occupied until local cleanup succeeds.
+
+The only tool, `execute_python`, takes `source` (32 KiB), optional `stdin`
+(8 KiB), `output_paths` (up to 16 distinct clean relative paths), and
+`attachment_ids` (up to 16 distinct opaque IDs). Nonempty attachment input
+fails as `attachments_unavailable` until Conversation authorization and
+staging land. Each Run permits eight calls. Read `tool_calls`, `execution_ns`
+and `budget_ns` for progress. The last two are nanoseconds. The default
+`--run-execution-budget=10m` applies to newly admitted Runs.
+
+Each model attempt has a 90 s deadline.
 A Control Plane that restarts during the request can retry after 95 s. The
 attempt is already charged. The cap is three attempts per decision, twelve
 per Run. A committed decision never needs a second request.
 
-SSE data is JSON with type, run_id, state and at. For `delta` events render
+SSE data is JSON with type, run_id, state and at. Events `tool_call`,
+`waiting`, `executing`, `recovering` and `result` identify the Execution.
+The `tool_call` text is Python source. The `result` text is JSON containing
+status, up to 4096 bytes per output stream, truncation flags, resource usage
+and any declared file metadata. The complete bounded result stays in
+PostgreSQL. For `delta` events render
 `text` provisionally. Reset it on `model_started` and `model_retry`.
 On `finished`, read Messages again and close the stream. To reconnect, send
 `Last-Event-ID` or `?after=N` with the last processed ID. The header takes

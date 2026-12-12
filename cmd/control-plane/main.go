@@ -41,7 +41,10 @@ func run(arguments []string) error {
 	recoveryWindow := flags.Duration("recovery-window", 30*time.Second, "bounded same-Worker recovery window after a missed lease heartbeat")
 	if err := flags.Parse(arguments); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			fmt.Fprintln(os.Stdout, "Usage: control-plane --tls-cert CERT --tls-key KEY [--listen=127.0.0.1:8443] [--operator-listen=127.0.0.1:8080] [--lease-duration=2m] [--recovery-window=30s]")
+			fmt.Fprintln(os.Stdout, "Usage: control-plane --tls-cert CERT --tls-key KEY [options]")
+			flags.SetOutput(os.Stdout)
+			flags.PrintDefaults()
+			fmt.Fprintln(os.Stdout, "Set AGENT_DATABASE_URL. The Operator listener also needs AGENT_MODEL_BASE_URL, AGENT_MODEL_NAME and, for remote providers, AGENT_MODEL_CREDENTIAL.")
 			return nil
 		}
 		return errors.New("invalid Control Plane options (use --help)")

@@ -81,4 +81,4 @@ Windows 上的数据库/HTTP 测试证明持久化和协议行为，Linux 权限
 
 面试时我可以说：“我实现了按节点管理的 Worker 凭据，用 PostgreSQL 事务和带代际的租约协调执行权，并让非特权 Worker 对接自研 Linux 沙箱。通过并发领取、过期拒绝和提交后断连测试，验证执行权约束与结果提交幂等。”
 
-边界也要明确：当前每个 Agent Run 只有一次 Execution，没有完整 Agent Loop、心跳恢复、跨 Worker 迁移或公网生产部署。不确定执行不会自动重跑，防止重复副作用。
+T22–T24 当时只验证每个 Agent Run 的一次 Execution。后续的同 Worker 心跳恢复和多轮 Agent Loop 见[多轮演示手册](../agent-demo.md)。结果不明的执行不会自动重跑。

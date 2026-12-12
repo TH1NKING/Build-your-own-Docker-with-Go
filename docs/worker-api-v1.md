@@ -2,16 +2,16 @@
 
 T22 / #28、T23 / #29、T24 / #30 建立 Worker 身份、持久 Execution 领取和单次沙箱执行链路。Control Plane 访问 PostgreSQL；Worker 只持有自己的凭据，通过校验证书的 HTTPS 调用 Worker API，再通过本地 Unix socket 请求 Sandbox Supervisor。
 
-T27 / #33 增加持久容量预留与有界并发；T31 / #37 增加同 Worker、原 Sandbox 的心跳恢复和 `worker_lost` 终止。当前仍是一份 Agent Run 对应一次 Execution，不包含完整 Agent Loop 或 Operator Console。
+T27 / #33 增加持久容量预留与有界并发；T31 / #37 增加同 Worker、原 Sandbox 的心跳恢复和 `worker_lost` 终止。T28–T33 增加同一 Run 的连续执行、累计时间预算、排队恢复、跨会话并发和取消。
 
 ## 启动与凭据
 
-先配置 Control Plane 的 `AGENT_DATABASE_URL` 并运行 `agentctl migrate`。启动要求迁移版本至少为 5；0004、0005 分别添加容量预留和恢复状态，原有已发布迁移内容不变。
+先配置 Control Plane 的 `AGENT_DATABASE_URL` 并运行 `agentctl migrate`。启动要求迁移版本至少为 10。升级时先排空旧 Worker，再运行迁移并替换同版二进制。
 
 ```sh
-agentctl worker provision --id worker-home --expires-at 2026-12-01T00:00:00Z
+agentctl worker provision --id worker-home --expires-at 2030-12-01T00:00:00Z
 agentctl worker list
-agentctl worker rotate --id worker-home --expires-at 2027-01-01T00:00:00Z
+agentctl worker rotate --id worker-home --expires-at 2031-01-01T00:00:00Z
 agentctl worker revoke --id worker-home
 ```
 
@@ -31,7 +31,7 @@ worker --control-plane https://localhost:8443 \
   --profile-identity sha256:<installed-profile-digest> --capacity 2
 ```
 
-使用系统信任的证书时可省略 `--ca-file`。Worker 拒绝 HTTP、不校验证书的 Transport 和重定向；启动环境不需要数据库、模型或对象存储凭据。当前 Control Plane 入口只接受 loopback IP，在监听前检查数据库、迁移和列类型，不自动迁移或公开 Operator 路由。跨机器生产入口和角色部署分别由 T48、T50 完成。
+使用系统信任的证书时可省略 `--ca-file`。Worker 拒绝 HTTP、不校验证书的 Transport 和重定向；启动环境不需要数据库、模型或对象存储凭据。当前 Control Plane 入口只接受 loopback IP，在监听前检查数据库、迁移和列类型，不会自动迁移。加上 `--operator-listen 127.0.0.1:8080` 和[模型配置](operator-api-v1.md)即可独立启用私有控制台。跨机器生产入口和角色部署分别由 T48、T50 完成。
 
 `--capacity` 为 1–64，默认 2；有占用时拒绝改变容量，相同配置幂等。并发 2 个 Sandbox 还需要为 Supervisor 预留至少 131072 个 subordinate UID/GID（`--subid-count 131072`）以及相应的 cgroup、内存和结果暂存预算。容量数字不会自动扩容这些底层资源。
 
@@ -60,13 +60,14 @@ agentctl worker confirm-legacy-cleanup --id worker-home
 | `/worker/v1/bind-sandbox` | `execution_id`、`generation`、`sandbox_id` | 创建前持久绑定原 Sandbox，返回 `204` |
 | `/worker/v1/heartbeat` | 同上 | 活租约续期，`200` 返回 Authority |
 | `/worker/v1/recover` | 同上 | 窗口内恢复原绑定，`200` 返回 Authority |
+| `/worker/v1/next` | 同上 | 200，等待时 `{"done":false}`，后续任务含 `lease`，结束时 `{"done":true}` |
 | `/worker/v1/outstanding` | `{}` | `200` 返回本 Worker 最多 64 条未释放预留 |
 
 Lease 包含 `execution_id`、`agent_run_id`、`generation`、数据库生成的 `expires_at`，以及有界 `source`、`stdin`、`output_paths`。Profile identity 来自 Worker 可信启动配置，Worker 自行产生不可预测的 Sandbox ID。
 
-Authority 包含仅有身份与期限的 `lease`、`state`、`server_time`、`recovery_until`。Outstanding 条目包含同样的精简 `lease`、`sandbox_id`、`state` 和升级清理状态，没有可供重跑的 Workload。已完成结果的 heartbeat/recover 仅确认 `completed`，不续租、不修改结果。
+Authority 包含仅有身份与期限的 `lease`、`state`、`server_time`、`recovery_until`。Outstanding 条目包含同样的精简 `lease`、`sandbox_id`、`state` 和升级清理状态，没有可供重跑的 Workload。单步任务结束或整个 Run 结束后，心跳确认 `completed` 并停止续租。`run_scoped` 租约在两次执行间继续保留原 Sandbox 的心跳和名额，结果始终不可修改。`remaining_ns` 是 Control Plane 下发的剩余时间，只能缩短 Supervisor 的单次执行期限。
 
-错误状态为 `400` 非法协议或结果，`401` 无效、撤销或到期凭据，`409` 错误 Worker、代际、失效租约或冲突结果，`429` 本实例处理容量不足，`503` 数据库暂不可用。响应不带数据库错误详情或凭据，未知路由不能访问 Operator 功能。
+错误状态为 `400` 非法协议或结果，`401` 无效、撤销或到期凭据，`409` 错误 Worker、代际、失效租约或冲突结果，`410` 当前任务已取消，`429` 本实例处理容量不足，`503` 数据库暂不可用。响应不带数据库错误详情或凭据，未知路由不能访问 Operator 功能。
 
 小请求最多 1 KiB，拒绝未知字段、重复字段和多个 JSON 值。报告最多 162 MiB，以容纳 Supervisor 两个 8 MiB 输出流的最坏 JSON 转义及 32 MiB 文件的 base64 编码；这是编码上限，默认实际 stdout/stderr 配额仍各为 1 MiB。报告解码最多接受 16 个文件，并在读取第 17 个元素前拒绝；单次只处理一个报告。文件内容合计最多 32 MiB，必须与声明顺序、大小和 SHA-256 一致。提取失败须显式给出 `output_error`，不得发布部分文件。
 
@@ -78,11 +79,11 @@ HTTP 读头期限 5 秒，读写期限 35 秒，最多 64 个并发请求、每�
 
 ## 事务与失败语义
 
-可信的 `executionqueue.Store.Enqueue` 是后续 Tool Call 持久化入口和测试设置边界，不在 Worker listener 暴露。当前 tracer 限定一个 Agent Run 对应一个 Execution；重复 ID 或 Run 返回冲突，T28 负责多步执行和 Sandbox 驻留。
+`executionqueue.EnqueueTx` 与模型决策、事件共用一个事务。普通 Claim 只领取没有前序步骤的任务。后续步骤由原 Worker 用前一步的 ID、代际和 Sandbox ID 轮询 `next`，在同一事务中转移唯一的槽位。确认丢失后重试只会拿到同一个后续任务。过期租约须先确认原 Sandbox 存活并完成恢复。
 
 领取事务先锁 Worker 行并验证凭据，检查未释放预留数量低于配置容量，再通过 `FOR UPDATE SKIP LOCKED` 选择 `queued` Execution，原子写入 Worker、租约代际、期限和容量占用。队列为空或没有名额时均返回 `204`，不会先领取再等待本地资源。
 
-租约默认 2 分钟，恢复窗口默认 30 秒，两者均支持可信配置 100 ms–1 h。数据库时间裁决权限；Worker 用服务端时间差和本地请求开始时刻安排单调计时的 watchdog，避免时钟偏差或网络延迟延长授权。正常心跳间隔约为租约长度的三分之一，最长 10 秒；失败重试使用 Worker 的 `--retry-interval`。
+租约默认 2 分钟，恢复窗口默认 30 秒，两者均支持可信配置 100 ms–1 h。数据库时间裁决权限；Worker 用服务端时间差和本地请求开始时刻安排单调计时的 watchdog，避免时钟偏差或网络延迟延长授权。正常心跳间隔约为租约长度的三分之一，单步最长 10 秒，Run 内最长 250 毫秒以便响应取消。失败重试使用 Worker 的 `--retry-interval`。
 
 普通心跳不能恢复过期租约。Worker 先通过只读 `InspectSandbox` 核对原 Sandbox，再用同 Worker、当前代际和同一绑定调用 Recover。没有发生所有权转移，所以恢复保留代际。失联时已有本地执行可在恢复窗口内继续；每次 Execution 的 Supervisor 执行期限仍独立生效。
 
@@ -106,7 +107,7 @@ Workload 和结果保存为规范化 JSON 的 `bytea`，保留合法 NUL 输入�
 
 Worker 使用有界并发槽，每个 Agent Run 使用新 Sandbox。Complete 不释放名额；独立清理期限内 Destroy 成功后才发送 Release。Release 对未完成执行同时确认 `worker_lost`，防止已销毁的 Sandbox 再获得执行权。清理失败的 Node 保持停止，即使稍后外部修复了容量也不会自行恢复接单。
 
-每轮领取前，Worker 可从 Outstanding 清理 `completed`／`worker_lost` 的旧预留；不会触碰其他进程仍持有的 `leased`／`recovering`，也不会从库存重发 Python。默认长轮询 20 秒、重试间隔 250 ms、健康报告预算 30 秒、独立清理期限 10 秒，均由可信启动参数配置。撤销凭据可能使清理确认无法上报，此时数据库保守保留占用；恢复可信凭据后通过同 Worker 的终态清理路径处理。
+每轮领取前，Worker 可从 Outstanding 清理 `completed`、`cancelled` 和 `worker_lost` 的旧预留；不会触碰其他进程仍持有的 `leased`／`recovering`，也不会从库存重发 Python。默认长轮询 20 秒、重试间隔 250 ms、健康报告预算 30 秒、独立清理期限 10 秒，均由可信启动参数配置。撤销凭据可能使清理确认无法上报，此时数据库保守保留占用；恢复可信凭据后通过同 Worker 的终态清理路径处理。
 
 ## 验收
 

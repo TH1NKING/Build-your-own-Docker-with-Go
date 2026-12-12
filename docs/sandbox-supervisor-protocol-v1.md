@@ -125,8 +125,13 @@ or Execution duration. CPU values must be at least 10 millicores and fit the
 quota conversion. Memory must be positive, swap nonnegative, and both must be
 whole memory pages; PID count must be positive. Invalid budgets fail startup.
 Execution timeout is a positive Go duration (for example `500ms` or `75s`);
-zero and negative durations are rejected. It is trusted startup policy, never
-a Worker request or Workload override.
+zero and negative startup durations are rejected. The trusted Worker may
+forward a positive `remaining_ns` from the Control Plane. The Supervisor
+enforces the smaller of these two durations. Omission or zero uses the
+Supervisor policy. Negative values fail. A Workload cannot set either.
+The immutable result reports `resource_usage.wall_ns` from the monotonic
+clock between releasing the launcher and observing exit or expiry. Waiting
+for a model, acquiring a Sandbox and cleanup are outside that interval.
 Each stdout/stderr budget is a positive byte count up to the v1 safety ceiling of
 8 MiB. Output policy travels only on the private Supervisor-to-Init channel;
 the Init validates the same range before allocating its capture buffers.
