@@ -17,6 +17,12 @@ import (
 
 const modelTimeout = 90 * time.Second
 
+func (s *Server) stopRequest(id string) {
+	if stop, ok := s.requests.Load(id); ok {
+		stop.(context.CancelFunc)()
+	}
+}
+
 // Run advances durable work independently of request and SSE lifetimes.
 // Only short state transitions hold a database lock, never provider I/O.
 func (s *Server) Run(ctx context.Context) {
@@ -53,6 +59,7 @@ func (s *Server) Run(ctx context.Context) {
 
 func (s *Server) advance(ctx context.Context) (Run, error) {
 	var next Run
+	var lostID string
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		r, err := agentrun.Scan(tx.QueryRow(ctx, `SELECT `+agentrun.Columns+` FROM control_plane.agent_runs
             WHERE finished_at IS NULL AND (
@@ -68,12 +75,13 @@ func (s *Server) advance(ctx context.Context) (Run, error) {
 		if r.State != "pending" && r.State != "model" && r.ResumeState == "" {
 			return observe(ctx, tx, r)
 		}
-		lease, err := modelLease(ctx, tx, r)
+		lease, err := lockProgress(ctx, tx, r)
 		if err != nil {
 			return err
 		}
 		switch {
 		case lease == "worker_lost":
+			lostID = r.ID
 			return r.Finish(ctx, tx, "failed", "worker_lost")
 		case lease == "recovering" && r.ResumeState == "":
 			return pauseModel(ctx, tx, r)
@@ -101,6 +109,9 @@ func (s *Server) advance(ctx context.Context) (Run, error) {
 		next = r
 		return r.Emit(ctx, tx, agentrun.Event{Type: "model_started"})
 	})
+	if err == nil && lostID != "" {
+		s.stopRequest(lostID)
+	}
 	return next, err
 }
 
@@ -151,7 +162,7 @@ func (s *Server) duringAttempt(ctx context.Context, r Run, apply func(pgx.Tx, bo
 		if err != nil {
 			return err
 		}
-		lease, err := modelLease(ctx, tx, r)
+		lease, err := lockProgress(ctx, tx, r)
 		if err != nil {
 			return err
 		}

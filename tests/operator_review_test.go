@@ -65,7 +65,10 @@ func reviewServer(t *testing.T, handler http.Handler) *reviewPlane {
 	p.startLoop = func() {
 		loop, stop := context.WithCancel(ctx)
 		done := make(chan struct{})
-		runner := operator.New(db, client, 10*time.Minute)
+		runner := app
+		if p.stopLoop != nil {
+			runner = operator.New(db, client, 10*time.Minute)
+		}
 		go func() { defer close(done); runner.Run(loop) }()
 		p.stopLoop = func() { stop(); <-done }
 		t.Cleanup(p.stopLoop)
@@ -268,6 +271,35 @@ func TestOperatorCancelAfterAcknowledgedResult(t *testing.T) {
 	}
 	if before.ExecutionNS != 37000000 || after.ExecutionNS != 37000000 || after.State != "cancelled" || results != 1 || finished != 1 {
 		t.Fatalf("37 ms acknowledged, before=%+v after=%+v results=%d finished=%d", before, after, results, finished)
+	}
+}
+
+func TestOperatorLateCancelDoesNotOverrideWorkerLoss(t *testing.T) {
+	p := reviewServer(t, modelsim.Handler(func(modelsim.Request) modelsim.Reply { return reviewCall() }))
+	_, lease := p.claim(t)
+	p.stopLoop()
+	p.report(t, lease)
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		entries, err := p.worker.Outstanding(t.Context())
+		if err != nil || len(entries) != 1 || time.Now().After(deadline) {
+			t.Fatalf("original reservation: %+v %v", entries, err)
+		}
+		if entries[0].State == "worker_lost" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	for range 2 {
+		var r observedRun
+		operatorRequest(t, "POST", p.api+"/runs/"+lease.AgentRunID+"/cancel", "{}", 200, &r)
+		if r.State != "failed" || r.Reason != "worker_lost" || r.ExecutionNS != 37000000 {
+			t.Fatalf("cancel after deadline: %+v", r)
+		}
+	}
+	events := readEvents(t, p.api, lease.AgentRunID, 0, "")
+	if events[len(events)-1].Reason != "worker_lost" {
+		t.Fatalf("terminal reason: %+v", events)
 	}
 }
 

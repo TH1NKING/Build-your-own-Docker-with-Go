@@ -12,15 +12,19 @@ import (
 // The caller already holds the Run lock. Acquire the reservation before
 // sampling the database clock, so a concurrent sweep, recovery or release
 // cannot change ownership between the decision and its publication.
-func modelLease(ctx context.Context, tx pgx.Tx, r Run) (string, error) {
+func lockProgress(ctx context.Context, tx pgx.Tx, r Run) (string, error) {
 	if r.ExecutionID == "" {
 		return "", nil
 	}
-	if _, err := tx.Exec(ctx, `SELECT id FROM control_plane.executions WHERE id=$1 FOR UPDATE`, r.ExecutionID); err != nil {
+	// A queued continuation still depends on the preceding reservation.
+	// Lock in handoff order, then sample the effective state.
+	if _, err := tx.Exec(ctx, `SELECT id FROM control_plane.executions
+        WHERE id=$1 OR id=(SELECT previous_id FROM control_plane.executions WHERE id=$1 AND state='queued')
+        ORDER BY queued_order FOR UPDATE`, r.ExecutionID); err != nil {
 		return "", err
 	}
 	var state string
-	err := tx.QueryRow(ctx, `SELECT effective_state FROM control_plane.execution_status WHERE id=$1`, r.ExecutionID).Scan(&state)
+	err := tx.QueryRow(ctx, `SELECT progress FROM control_plane.run_executions WHERE id=$1`, r.ExecutionID).Scan(&state)
 	return state, err
 }
 

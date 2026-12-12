@@ -229,6 +229,10 @@ func TestWorkerExecutionAgentWaitsForResultSpace(t *testing.T) {
 		}
 	}
 	checkRejected("held-0", sandboxsupervisor.ErrorCodeExecutionExists)
+	dropped, err := lab.local.GetExecutionResult(ctx, sandboxsupervisor.GetExecutionResultRequest{RequestID: "read-acked", SandboxID: "holder", ExecutionID: "held-0"})
+	if err != nil || dropped.Error == nil || dropped.Error.Code != sandboxsupervisor.ErrorCodeResultNotFound {
+		t.Fatalf("acknowledged local bytes still present: %+v %v", dropped, err)
+	}
 	original, err := lab.local.GetExecutionResult(ctx, sandboxsupervisor.GetExecutionResultRequest{RequestID: "read", SandboxID: "holder", ExecutionID: "held-1"})
 	if err != nil || original.Result == nil || original.Result.Stdout != "7\n" {
 		t.Fatalf("evicted unacknowledged result: %+v %v", original, err)

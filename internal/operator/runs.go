@@ -1,7 +1,6 @@
 package operator
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -69,15 +68,20 @@ func (s *Server) cancel(w http.ResponseWriter, req *http.Request) {
 		if err != nil || r.FinishedAt != nil {
 			return err
 		}
+		progress, err := lockProgress(ctx, tx, r)
+		if err != nil {
+			return err
+		}
+		if progress == "worker_lost" {
+			return r.Finish(ctx, tx, "failed", "worker_lost")
+		}
 		return r.Finish(ctx, tx, "cancelled", "operator_cancelled")
 	})
 	if err != nil {
 		result(w, 200, nil, err)
 		return
 	}
-	if stop, ok := s.requests.Load(id); ok {
-		stop.(context.CancelFunc)()
-	}
+	s.stopRequest(id)
 	s.run(w, req)
 }
 
