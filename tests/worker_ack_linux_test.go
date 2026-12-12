@@ -152,7 +152,7 @@ func interceptSupervisor(t *testing.T, upstream string, send func(net.Conn, stri
 // A healthy empty response resets the failure interval. A lost handoff
 // response must resolve to the same child or release that child's slot.
 func TestWorkerExecutionContinuationOutage(t *testing.T) {
-	for _, mode := range []string{"outage", "stall", "wait-and-retry", "separate-outages", "reconnect", "lost-transfer", "cancel-after-transfer", "unreachable-after-transfer"} {
+	for _, mode := range []string{"outage", "stall", "incomplete", "long-backoff", "wait-and-retry", "separate-outages", "reconnect", "lost-transfer", "cancel-after-transfer", "unreachable-after-transfer"} {
 		t.Run(mode, func(t *testing.T) {
 			fixture, identity := installedSandboxExecutionFixture(t)
 			t.Cleanup(startSandboxSupervisor(t, fixture, "--subuid-start", "200000", "--subgid-start", "300000", "--subid-count", "65536", "--cgroup-root", os.Getenv("SANDBOX_CGROUP_ROOT")))
@@ -225,7 +225,17 @@ func TestWorkerExecutionContinuationOutage(t *testing.T) {
 							if n == 24 {
 								close(ready)
 							}
-						case "outage", "stall":
+						case "incomplete":
+							// After a transport failure a complete but invalid
+							// reply must not be mistaken for a healthy empty poll.
+							if n <= 4 {
+								http.Error(w, "busy", 503)
+								return
+							}
+							w.Header().Set("Content-Type", "application/json")
+							_, _ = io.WriteString(w, "{}")
+							return
+						case "outage", "stall", "long-backoff":
 							if mode == "stall" && n > 1 {
 								_, _ = io.Copy(io.Discard, r.Body)
 								<-r.Context().Done()
@@ -270,14 +280,28 @@ func TestWorkerExecutionContinuationOutage(t *testing.T) {
 			operator <- p
 			c := createConversation(t, p.api)
 			run := submitMessage(t, c, "[13,5,-2]")
-			node, err := worker.New(worker.Config{API: p.worker, SupervisorSocket: fixture.socketPath, ProfileIdentity: identity, ReportTimeout: time.Second, RetryInterval: 60 * time.Millisecond})
+			retry := 60 * time.Millisecond
+			if mode == "long-backoff" {
+				retry = time.Minute
+			}
+			node, err := worker.New(worker.Config{API: p.worker, SupervisorSocket: fixture.socketPath, ProfileIdentity: identity, ReportTimeout: time.Second, RetryInterval: retry})
 			if err != nil {
 				t.Fatal(err)
 			}
 			claimed, err := node.RunOnce(ctx)
 			t.Logf("%s: polls=%d heartbeats=%d reports=%d err=%v", mode, polls.Load(), beats.Load(), reports.Load(), err)
-			if err != nil || !claimed || ctx.Err() != nil || polls.Load() < 2 || beats.Load() < 1 {
+			if err != nil || !claimed || ctx.Err() != nil || beats.Load() < 1 {
 				t.Fatal("unbounded retry or premature failure")
+			}
+			if mode == "long-backoff" {
+				if polls.Load() != 1 {
+					t.Fatal("retry beyond the reporting deadline")
+				}
+			} else if polls.Load() < 2 {
+				t.Fatal("missing retry")
+			}
+			if mode == "incomplete" && polls.Load() != 5 {
+				t.Fatal("malformed response was retried")
 			}
 			if (mode == "lost-transfer" || mode == "unreachable-after-transfer" || mode == "cancel-after-transfer") && !lost.Load() {
 				t.Fatal("test did not interrupt a committed handoff")
@@ -293,7 +317,7 @@ func TestWorkerExecutionContinuationOutage(t *testing.T) {
 				if end.Reason != "operator_cancelled" || reports.Load() != 1 || end.ExecutionNS == 0 || !inventoryInterrupted.Load() {
 					t.Fatalf("cancelled handoff: %+v", end)
 				}
-			} else if mode == "outage" || mode == "stall" || mode == "unreachable-after-transfer" {
+			} else if mode == "outage" || mode == "stall" || mode == "incomplete" || mode == "long-backoff" || mode == "unreachable-after-transfer" {
 				end := waitForState(t, p.api, run.ID, "failed")
 				if end.Reason != "worker_lost" || reports.Load() != 1 || end.ExecutionNS == 0 {
 					t.Fatalf("uncertain handoff: %+v", end)

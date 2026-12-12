@@ -58,6 +58,31 @@ func TestModelAdapterRoundTrip(t *testing.T) {
 	}
 }
 
+func TestModelAdapterArgumentByteLimit(t *testing.T) {
+	const limit = 128 << 10
+	for _, size := range []int{limit, limit + 1} {
+		args := strings.Repeat(" ", size-2) + "{}"
+		provider := httptest.NewServer(modelsim.Handler(func(modelsim.Request) modelsim.Reply {
+			return modelsim.Reply{Call: &model.ToolCall{ID: "c1", Type: "function", Function: model.Function{Name: "execute_python", Arguments: args}}}
+		}))
+		t.Cleanup(provider.Close)
+		client, err := model.New(provider.URL+"/v1", "test", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, delta := range []func(string){nil, func(string) {}} {
+			reply, err := client.Complete(t.Context(), []model.Message{{Role: "user", Content: "test"}}, nil, delta)
+			if size == limit {
+				if err != nil || len(reply.ToolCalls) != 1 || reply.ToolCalls[0].Function.Arguments != args {
+					t.Errorf("changed or rejected %d bytes, stream=%t: %v", size, delta != nil, err)
+				}
+			} else if !errors.Is(err, model.ErrProtocol) || len(reply.ToolCalls) != 0 {
+				t.Errorf("accepted %d raw argument bytes, stream=%t: %v", size, delta != nil, err)
+			}
+		}
+	}
+}
+
 func TestModelAdapterFailureClasses(t *testing.T) {
 	cases := []struct {
 		name  string

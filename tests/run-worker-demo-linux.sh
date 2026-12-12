@@ -83,7 +83,7 @@ worker_required_cases() {
     TestWorkerExecutionLocalAcknowledgement)
       printf '%s\n' lost delayed silent invalid ;;
     TestWorkerExecutionContinuationOutage)
-      printf '%s\n' outage stall wait-and-retry separate-outages reconnect lost-transfer cancel-after-transfer unreachable-after-transfer ;;
+      printf '%s\n' outage stall incomplete long-backoff wait-and-retry separate-outages reconnect lost-transfer cancel-after-transfer unreachable-after-transfer ;;
     TestWorkerExecutionLongIDs) printf '%s\n' 56 57 64 ;;
   esac
 }

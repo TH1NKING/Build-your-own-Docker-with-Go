@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -255,6 +256,57 @@ func TestOperatorLostWorkerFencesModel(t *testing.T) {
 			events := readEvents(t, p.api, l.AgentRunID, 0, "")
 			if events[len(events)-1].Reason != "worker_lost" {
 				t.Fatalf("lost outcome: %+v", events)
+			}
+		})
+	}
+}
+
+func TestOperatorToolResultUTF8Boundaries(t *testing.T) {
+	const limit = 4096
+	for _, tc := range []struct {
+		name, stdout, stderr, wantOut, wantErr string
+		cut                                    bool
+	}{
+		{"split", strings.Repeat("a", limit-1) + "中", strings.Repeat("b", limit-3) + "🍎", strings.Repeat("a", limit-1), strings.Repeat("b", limit-3), true},
+		{"exact", strings.Repeat("中", 1365) + "!", strings.Repeat("🍎", 1024), strings.Repeat("中", 1365) + "!", strings.Repeat("🍎", 1024), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			received := make(chan string, 1)
+			p := reviewServer(t, modelsim.Handler(func(r modelsim.Request) modelsim.Reply {
+				last := r.Messages[len(r.Messages)-1]
+				if last.Role == "user" {
+					return reviewCall()
+				}
+				received <- last.Content
+				return modelsim.Reply{Content: "done"}
+			}))
+			_, lease := p.claim(t)
+			res := reviewResult(lease)
+			res.Stdout, res.Stderr = tc.stdout, tc.stderr
+			if err := p.worker.Complete(t.Context(), lease, res); err != nil {
+				t.Fatal(err)
+			}
+			waitForState(t, p.api, lease.AgentRunID, "succeeded")
+			var eventText string
+			for _, e := range readEvents(t, p.api, lease.AgentRunID, 0, "") {
+				if e.Type == "result" {
+					eventText = e.Text
+				}
+			}
+			select {
+			case text := <-received:
+				if text == "" || text != eventText {
+					t.Fatal("model and SSE must see the same tool result")
+				}
+			default:
+				t.Fatal("model did not receive tool output")
+			}
+			var got sandboxsupervisor.ExecutePythonResult
+			if err := json.Unmarshal([]byte(eventText), &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.Stdout != tc.wantOut || got.Stderr != tc.wantErr || got.Truncated != tc.cut || got.StdoutTruncated != tc.cut || got.StderrTruncated != tc.cut {
+				t.Fatalf("invalid excerpts, stdout=%d stderr=%d truncated=%t", len(got.Stdout), len(got.Stderr), got.Truncated)
 			}
 		})
 	}
