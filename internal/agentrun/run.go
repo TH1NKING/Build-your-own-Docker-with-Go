@@ -11,6 +11,7 @@ import (
 )
 
 type Run struct {
+	ResumeState      string     `json:"-"`
 	BudgetNS         int64      `json:"budget_ns"`
 	ExecutionNS      int64      `json:"execution_ns"`
 	ID               string     `json:"id"`
@@ -27,11 +28,11 @@ type Run struct {
 	FinishedAt       *time.Time `json:"finished_at,omitempty"`
 }
 
-const Columns = `budget_ns,execution_ns,id,conversation_id,input_id,answer_id,state,reason,attempts,tool_calls,COALESCE(execution_id,''),decision_attempts,created_at,finished_at`
+const Columns = `COALESCE(resume_state,''),budget_ns,execution_ns,id,conversation_id,input_id,answer_id,state,reason,attempts,tool_calls,COALESCE(execution_id,''),decision_attempts,created_at,finished_at`
 
 func Scan(row pgx.Row) (Run, error) {
 	var r Run
-	err := row.Scan(&r.BudgetNS, &r.ExecutionNS, &r.ID, &r.ConversationID, &r.InputID, &r.AnswerID, &r.State, &r.Reason,
+	err := row.Scan(&r.ResumeState, &r.BudgetNS, &r.ExecutionNS, &r.ID, &r.ConversationID, &r.InputID, &r.AnswerID, &r.State, &r.Reason,
 		&r.Attempts, &r.ToolCalls, &r.ExecutionID, &r.DecisionAttempts, &r.CreatedAt, &r.FinishedAt)
 	return r, err
 }
@@ -63,11 +64,11 @@ func (r Run) Emit(ctx context.Context, tx pgx.Tx, e Event) error {
 }
 
 func (r Run) Finish(ctx context.Context, tx pgx.Tx, state, reason string) error {
+	r.State, r.Reason = state, reason
 	if err := r.closeExecutions(ctx, tx); err != nil {
 		return err
 	}
-	r.State, r.Reason = state, reason
-	_, err := tx.Exec(ctx, `UPDATE control_plane.agent_runs SET state=$2,reason=$3,answer_id=$4,finished_at=clock_timestamp(),execution_ns=$5 WHERE id=$1`, r.ID, state, reason, r.AnswerID, r.ExecutionNS)
+	_, err := tx.Exec(ctx, `UPDATE control_plane.agent_runs SET state=$2,reason=$3,answer_id=$4,finished_at=clock_timestamp(),execution_ns=$5,resume_state=NULL,deferred_decision=NULL WHERE id=$1`, r.ID, state, reason, r.AnswerID, r.ExecutionNS)
 	if err != nil {
 		return err
 	}
@@ -82,7 +83,9 @@ func (r Run) closeExecutions(ctx context.Context, tx pgx.Tx) error {
         SELECT id FROM control_plane.executions
         WHERE agent_run_id=$1 AND state IN ('queued','leased','recovering')
         ORDER BY queued_order FOR UPDATE)
-        UPDATE control_plane.executions e SET state=CASE WHEN result IS NULL THEN 'cancelled' ELSE 'completed' END
-        FROM active WHERE e.id=active.id`, r.ID)
+        UPDATE control_plane.executions e SET state=CASE
+            WHEN $2='worker_lost' AND worker_id IS NOT NULL THEN 'worker_lost'
+            WHEN result IS NULL THEN 'cancelled' ELSE 'completed' END
+        FROM active WHERE e.id=active.id`, r.ID, r.Reason)
 	return err
 }

@@ -73,7 +73,7 @@ func (s *Store) Outstanding(ctx context.Context, token string) ([]OutstandingExe
 	if err != nil {
 		return nil, err
 	}
-	rows, err := tx.Query(ctx, `SELECT id,agent_run_id,generation,lease_expires_at,sandbox_id,CASE WHEN state IN ('leased','recovering') AND recovery_until<=clock_timestamp() THEN 'worker_lost' WHEN state='leased' AND lease_expires_at<=clock_timestamp() THEN 'recovering' ELSE state END,cleanup_unknown FROM control_plane.executions WHERE worker_id=$1 AND NOT capacity_released ORDER BY queued_order LIMIT 64`, worker.ID)
+	rows, err := tx.Query(ctx, `SELECT id,agent_run_id,generation,lease_expires_at,sandbox_id,effective_state,cleanup_unknown FROM control_plane.execution_status WHERE worker_id=$1 AND NOT capacity_released ORDER BY queued_order LIMIT 64`, worker.ID)
 	if err != nil {
 		return nil, databaseError(ctx)
 	}

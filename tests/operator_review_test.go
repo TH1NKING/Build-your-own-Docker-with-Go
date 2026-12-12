@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,9 +23,10 @@ import (
 // hand to control the order of ACKs, expiry and cancellation. No sweeper runs:
 // durable decisions must remain correct even between recovery sweeps.
 type reviewPlane struct {
-	api      string
-	worker   *workerapi.Client
-	stopLoop func()
+	api       string
+	worker    *workerapi.Client
+	stopLoop  func()
+	startLoop func()
 }
 
 func reviewServer(t *testing.T, handler http.Handler) *reviewPlane {
@@ -59,12 +61,92 @@ func reviewServer(t *testing.T, handler http.Handler) *reviewPlane {
 	if err != nil {
 		t.Fatal(err)
 	}
-	loop, stop := context.WithCancel(ctx)
-	done := make(chan struct{})
-	go func() { defer close(done); app.Run(loop) }()
-	halt := func() { stop(); <-done }
-	t.Cleanup(halt)
-	return &reviewPlane{web.URL + "/operator/v1", w, halt}
+	p := &reviewPlane{api: web.URL + "/operator/v1", worker: w}
+	p.startLoop = func() {
+		loop, stop := context.WithCancel(ctx)
+		done := make(chan struct{})
+		runner := operator.New(db, client, 10*time.Minute)
+		go func() { defer close(done); runner.Run(loop) }()
+		p.stopLoop = func() { stop(); <-done }
+		t.Cleanup(p.stopLoop)
+	}
+	p.startLoop()
+	return p
+}
+
+func TestOperatorRecoveryResumesHeldDecision(t *testing.T) {
+	for _, outcome := range []string{"answer", "tool", "cancel", "expire"} {
+		t.Run(outcome, func(t *testing.T) {
+			var requests atomic.Int32
+			entered := make(chan struct{}, 1)
+			release := make(chan struct{})
+			p := reviewServer(t, modelsim.Handler(func(r modelsim.Request) modelsim.Reply {
+				if requests.Add(1) == 1 {
+					return reviewCall()
+				}
+				entered <- struct{}{}
+				select {
+				case <-release:
+				case <-t.Context().Done():
+				}
+				if outcome == "tool" {
+					reply := reviewCall()
+					reply.Call.ID = "call-2"
+					return reply
+				}
+				return modelsim.Reply{Content: "answer after recovery"}
+			}))
+			c, l := p.claim(t)
+			p.report(t, l)
+			select {
+			case <-entered:
+			case <-time.After(4 * time.Second):
+				t.Fatal("model did not receive result")
+			}
+			waitForState(t, p.api, l.AgentRunID, "recovering")
+			close(release)
+			readEvents(t, p.api, l.AgentRunID, 0, "decision_held")
+			p.stopLoop()
+			var history []struct{ Role, Content string }
+			operatorRequest(t, "GET", c+"/messages", "", 200, &history)
+			if len(history) != 1 || history[0].Role != "user" {
+				t.Fatalf("answer before recovery: %+v", history)
+			}
+			switch outcome {
+			case "cancel":
+				operatorRequest(t, "POST", p.api+"/runs/"+l.AgentRunID+"/cancel", "{}", 200, nil)
+				p.startLoop()
+				waitForState(t, p.api, l.AgentRunID, "cancelled")
+			case "expire":
+				p.startLoop()
+				end := waitForState(t, p.api, l.AgentRunID, "failed")
+				if end.Reason != "worker_lost" {
+					t.Fatal(end)
+				}
+			default:
+				if _, err := p.worker.Recover(t.Context(), l, "original"); err != nil {
+					t.Fatal(err)
+				}
+				p.startLoop()
+				if outcome == "answer" {
+					waitForState(t, p.api, l.AgentRunID, "succeeded")
+					operatorRequest(t, "GET", c+"/messages", "", 200, &history)
+					if len(history) != 2 || history[1].Content != "answer after recovery" {
+						t.Fatalf("lost held answer: %+v", history)
+					}
+				} else {
+					waitForState(t, p.api, l.AgentRunID, "waiting")
+					next, err := p.worker.Next(t.Context(), l, "original")
+					if err != nil || next.Lease == nil || next.Lease.RemainingNS != int64(10*time.Minute-37*time.Millisecond) {
+						t.Fatalf("missing continuation: %+v %v", next, err)
+					}
+				}
+			}
+			if requests.Load() != 2 {
+				t.Fatalf("repeated a model decision: %d requests", requests.Load())
+			}
+		})
+	}
 }
 
 func reviewCall() modelsim.Reply {

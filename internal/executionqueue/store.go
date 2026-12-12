@@ -181,7 +181,7 @@ func (s *Store) Get(ctx context.Context, id string) (Record, error) {
 	}
 	defer closeConnection(conn)
 	var workload, result []byte
-	err = conn.QueryRow(ctx, `SELECT workload,CASE WHEN state IN ('leased','recovering') AND recovery_until<=clock_timestamp() THEN 'worker_lost' WHEN state='leased' AND lease_expires_at<=clock_timestamp() THEN 'recovering' ELSE state END,COALESCE(worker_id,''),generation,lease_expires_at,result,recovery_until,sandbox_id,cleanup_unknown FROM control_plane.executions WHERE id=$1`, id).Scan(&workload, &r.State, &r.WorkerID, &r.Generation, &r.ExpiresAt, &result, &r.RecoveryUntil, &r.SandboxID, &r.CleanupUnknown)
+	err = conn.QueryRow(ctx, `SELECT workload,effective_state,COALESCE(worker_id,''),generation,lease_expires_at,result,recovery_until,sandbox_id,cleanup_unknown FROM control_plane.execution_status WHERE id=$1`, id).Scan(&workload, &r.State, &r.WorkerID, &r.Generation, &r.ExpiresAt, &result, &r.RecoveryUntil, &r.SandboxID, &r.CleanupUnknown)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ErrNotFound
 	}

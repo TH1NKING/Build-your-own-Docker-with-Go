@@ -8,7 +8,8 @@ const labels = {
 const actions = {
   submitted: "任务已接收", model_started: "请求模型", model_retry: "响应中断，准备重试",
   tool_call: "调用 execute_python", waiting: "等待可用的 Worker", executing: "执行 Python",
-  recovering: "等待原 Worker 恢复连接", result: "收到执行结果"
+  recovering: "等待原 Worker 恢复连接", recovered: "原 Worker 已恢复",
+  decision_held: "模型响应已暂存，等待原 Worker 恢复", result: "收到执行结果"
 };
 const reasons = {
   execution_time_limit: "累计执行时间已用完",
