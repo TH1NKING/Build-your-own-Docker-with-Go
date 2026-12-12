@@ -67,6 +67,7 @@ function showProgress(run, live) {
     if (live) status(state);
   }
   function display(e) {
+    if (e.type === "model_progress") return;
     if (e.type === "delta") {
       preview.textContent += e.text;
       return;
@@ -92,7 +93,7 @@ function showProgress(run, live) {
     try {
       const saved = JSON.parse(sessionStorage.getItem(key));
       if (saved) {
-        timeline = saved.timeline;
+        timeline = saved.timeline.filter(e => e.type !== "delta");
         timeline.forEach(display);
         cursor = saved.cursor;
       }
@@ -120,12 +121,13 @@ function showProgress(run, live) {
         return;
       }
       if (!live) return;
-      timeline.push(e);
+      if (e.type !== "delta" && e.type !== "model_progress") timeline.push(e);
       try { sessionStorage.setItem(key, JSON.stringify({timeline, cursor: message.lastEventId})); } catch {}
       if (follow) bottom();
     };
     stream.onerror = () => {
       if (!streams.has(stream)) return;
+      preview.textContent = "";
       if (live) $("#status").textContent = "重新连接中";
       if (stream.readyState === EventSource.CLOSED) {
         setTimeout(() => { if (streams.has(stream)) refresh(); }, 1500);
@@ -148,9 +150,20 @@ async function refresh() {
     const selected = list.find(c => c.id === location.hash.slice(1)) || list[0];
     const id = selected?.id || "";
     const path = "/conversations/" + id;
-    const runs = id ? await api(path + "/runs") : [];
-    const messages = id ? await api(path + "/messages") : [];
-    if (token !== revision) return;
+    // Each user Message commits with its Run. A second tab can submit
+    // between the reads, so retry the pair once before rendering.
+    let runs = [], messages = [], byInput;
+    if (id) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        runs = await api(path + "/runs");
+        if (token !== revision) return;
+        messages = await api(path + "/messages");
+        if (token !== revision) return;
+        byInput = new Map(runs.map(r => [r.input_id, r]));
+        if (messages.every(m => m.role !== "user" || byInput.has(m.id))) break;
+        if (attempt === 1) throw Error("会话已更新，正在重新加载。");
+      }
+    }
     if (id !== current) input.value = "";
     current = id;
     if (id) history.replaceState(null, "", "#" + id);
@@ -169,7 +182,6 @@ async function refresh() {
       add(thread, "div", "这次想完成什么任务？", "welcome");
       add(thread, "p", "提交任务后，可以在这里查看模型响应和执行记录。");
     }
-    const byInput = new Map(runs.map(r => [r.input_id, r]));
     for (const m of messages) {
       const article = add(thread, "article", "", m.role);
       const meta = add(article, "div", m.role === "user" ? "你" : "最终回答", "meta");
@@ -180,6 +192,7 @@ async function refresh() {
     }
     bottom();
   } catch (error) {
+    if (token !== revision) return;
     notice(error);
     setTimeout(() => { if (revision === token) refresh(); }, 2500);
   }

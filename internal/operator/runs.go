@@ -1,6 +1,7 @@
 package operator
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -148,7 +149,11 @@ func (s *Server) events(w http.ResponseWriter, req *http.Request) {
 		}
 		_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
 		for _, e := range records {
-			if _, err := fmt.Fprintf(w, "id: %d\ndata: %s\n\n", e.ID, e.Payload); err != nil {
+			payload, err := s.eventData(id, e.ID, e.Payload)
+			if err != nil {
+				return
+			}
+			if _, err := fmt.Fprintf(w, "id: %d\ndata: %s\n\n", e.ID, payload); err != nil {
 				return
 			}
 			after = e.ID
@@ -171,4 +176,26 @@ func (s *Server) events(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	}
+}
+
+func (s *Server) eventData(run string, id int64, data []byte) ([]byte, error) {
+	var e agentrun.Event
+	if err := json.Unmarshal(data, &e); err != nil {
+		return nil, err
+	}
+	switch e.Type {
+	case "delta":
+		// Older installations stored the preview itself. Preserve its
+		// cursor without replaying abandoned provider output.
+		e.Type, e.Text = "model_progress", ""
+	case "model_progress":
+		if request, ok := s.requests.Load(run); ok {
+			if text, ok := request.(*modelRequest).deltas.Load(id); ok {
+				e.Type, e.Text = "delta", text.(string)
+			}
+		}
+	default:
+		return data, nil
+	}
+	return json.Marshal(e)
 }

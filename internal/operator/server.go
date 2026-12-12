@@ -18,7 +18,7 @@ import (
 )
 
 type Server struct {
-	requests sync.Map // Run ID to in-flight model context.CancelFunc
+	requests sync.Map // Run ID to *modelRequest
 	budget   time.Duration
 	provider *model.Client
 	db       *pgxpool.Pool

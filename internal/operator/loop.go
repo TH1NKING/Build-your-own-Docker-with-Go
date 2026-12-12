@@ -17,9 +17,16 @@ import (
 
 const modelTimeout = 90 * time.Second
 
+// Only an in-flight request owns preview text (at most 128 KiB). Its
+// progress cursors survive a disconnect, the text never enters PostgreSQL.
+type modelRequest struct {
+	cancel context.CancelFunc
+	deltas sync.Map // SSE cursor to text
+}
+
 func (s *Server) stopRequest(id string) {
-	if stop, ok := s.requests.Load(id); ok {
-		stop.(context.CancelFunc)()
+	if request, ok := s.requests.LoadAndDelete(id); ok {
+		request.(*modelRequest).cancel()
 	}
 }
 
@@ -183,8 +190,9 @@ func (s *Server) duringAttempt(ctx context.Context, r Run, apply func(pgx.Tx, bo
 func (s *Server) decide(ctx context.Context, r Run) error {
 	request, cancel := context.WithTimeout(ctx, modelTimeout)
 	defer cancel()
-	s.requests.Store(r.ID, cancel)
-	defer s.requests.Delete(r.ID)
+	live := &modelRequest{cancel: cancel}
+	s.requests.Store(r.ID, live)
+	defer s.requests.CompareAndDelete(r.ID, live)
 	messages, err := s.messagesForDecision(request, r)
 	if err != nil || len(messages) == 0 {
 		return err
@@ -203,7 +211,11 @@ func (s *Server) decide(ctx context.Context, r Run) error {
 			if paused {
 				return nil
 			}
-			return r.Emit(request, tx, agentrun.Event{Type: "delta", Text: text})
+			id, err := r.AppendEvent(request, tx, agentrun.Event{Type: "model_progress"})
+			if err == nil {
+				live.deltas.Store(id, text)
+			}
+			return err
 		})
 	}
 	reply, modelErr := s.provider.Complete(request, messages, tools, func(text string) {
@@ -213,6 +225,7 @@ func (s *Server) decide(ctx context.Context, r Run) error {
 		}
 	})
 	flush()
+	live.deltas.Clear()
 	return s.duringAttempt(ctx, r, func(tx pgx.Tx, paused bool) error {
 		if modelErr != nil {
 			var retry *model.RetryableError
