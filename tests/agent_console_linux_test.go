@@ -36,15 +36,15 @@ func TestAgentConsoleDemo(t *testing.T) {
 		}
 		return reply
 	})
-	lab.startWorker()
 	origin := strings.TrimSuffix(lab.api, "/operator/v1")
 	fmt.Printf("AGENT_CONSOLE_URL=%s/\n", origin)
 	if port := os.Getenv("AGENT_TEST_DRIVER_PORT"); port != "" {
-		browserAcceptance(t, origin, port)
+		browserAcceptance(t, origin, port, lab.startWorker)
 		lab.cleaned(t)
 		fmt.Println("AGENT_BROWSER_PASS")
 		return
 	}
+	lab.startWorker()
 	fmt.Println("Submit a JSON integer array. Press Enter in this terminal to stop the disposable demo (30 minute limit).")
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt)
@@ -66,8 +66,9 @@ func TestAgentConsoleDemo(t *testing.T) {
 
 // ChromeDriver runs as the invoking operator, outside the privileged fixture.
 // Use the browser's element and navigation commands for all operator actions.
-func browserAcceptance(t *testing.T, origin, port string) {
+func browserAcceptance(t *testing.T, origin, port string, startWorker func()) {
 	t.Helper()
+	origin, resumed := disconnectWaiting(t, origin)
 	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
 		t.Fatal(err)
 	}
@@ -145,6 +146,17 @@ func browserAcceptance(t *testing.T, origin, port string) {
 			expected += n
 		}
 		submit(string(raw))
+		if i == 0 {
+			wait("document.querySelector('#status').innerText === '重新连接中'")
+			select {
+			case id := <-resumed:
+				t.Logf("Chrome reconnected at Last-Event-ID %s", id)
+			case <-time.After(12 * time.Second):
+				t.Fatal("EventSource did not reconnect at the last waiting event")
+			}
+			wait("document.querySelector('#status').innerText === '等待 Worker'")
+			startWorker()
+		}
 		wait("document.querySelector('details:last-of-type ol')?.innerText.includes('收到执行结果') === true")
 		command("POST", "/refresh", struct{}{})
 		wait(fmt.Sprintf("document.querySelectorAll('.assistant .content').length === %d", i+1))

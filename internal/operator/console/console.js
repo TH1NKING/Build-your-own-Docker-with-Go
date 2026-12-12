@@ -57,7 +57,9 @@ function showProgress(run, live) {
   const preview = add(box, "div", "", "preview");
   const key = "events-" + run.id;
   let cursor = "0";
+  let lastState = run.state;
   function update(state, reason) {
+    lastState = state;
     const note = reason && state !== "cancelled" ? " · " + (reasons[reason] || reason) : "";
     const stats = run.tool_calls ? " · " + run.tool_calls + " 次调用 · " + (run.execution_ns / 1e6).toFixed(0) + " ms" : "";
     summary.textContent = (labels[state] || state) + note + stats + " · 执行记录";
@@ -98,6 +100,10 @@ function showProgress(run, live) {
   function watch() {
     const stream = new EventSource("/operator/v1/runs/" + run.id + "/events?after=" + cursor);
     streams.add(stream);
+    // A resumed stream can be quiet indefinitely while the Worker is busy.
+    stream.onopen = () => {
+      if (live && streams.has(stream)) status(lastState);
+    };
     stream.onmessage = message => {
       if (!streams.has(stream)) return;
       const e = JSON.parse(message.data);
