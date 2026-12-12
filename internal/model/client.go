@@ -100,13 +100,11 @@ func (c *Client) Complete(ctx context.Context, messages []Message, tools []Tool,
 		return Message{}, &RetryableError{}
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == 429 {
-		if delay, ok := retryAfter(resp.Header.Get("Retry-After")); ok {
+	if resp.StatusCode == 429 || resp.StatusCode >= 500 && resp.StatusCode < 600 {
+		delay, ok := retryAfter(resp.Header.Get("Retry-After"))
+		if ok || resp.StatusCode != 429 {
 			return Message{}, &RetryableError{delay}
 		}
-	}
-	if resp.StatusCode >= 500 && resp.StatusCode < 600 {
-		return Message{}, &RetryableError{}
 	}
 	if resp.StatusCode != 200 {
 		return Message{}, ErrRejected

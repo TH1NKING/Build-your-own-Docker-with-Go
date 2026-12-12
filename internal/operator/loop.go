@@ -221,10 +221,15 @@ func (s *Server) decide(ctx context.Context, r Run) error {
 					return r.Finish(ctx, tx, "failed", "model_attempt_limit")
 				}
 				delay := max(time.Duration(r.DecisionAttempts)*250*time.Millisecond, retry.RetryAfter)
+				// Round an HTTP-date delay up to the scheduler's resolution.
+				ms := delay.Milliseconds()
+				if delay%time.Millisecond != 0 {
+					ms++
+				}
 				_, err := tx.Exec(ctx, `UPDATE control_plane.agent_runs SET
                     state=CASE WHEN $3 THEN 'recovering' ELSE 'pending' END,
                     resume_state=CASE WHEN $3 THEN 'pending' END,
-                    next_attempt_at=clock_timestamp()+$2::bigint*interval '1 millisecond' WHERE id=$1`, r.ID, delay.Milliseconds(), paused)
+                    next_attempt_at=clock_timestamp()+$2::bigint*interval '1 millisecond' WHERE id=$1`, r.ID, ms, paused)
 				if err != nil {
 					return err
 				}
@@ -238,6 +243,15 @@ func (s *Server) decide(ctx context.Context, r Run) error {
 				return r.Finish(ctx, tx, "failed", "model_protocol")
 			}
 			return r.Finish(ctx, tx, "failed", "model_rejected")
+		}
+		// Only this Run's accepted steps contribute tool messages. Their
+		// IDs must remain unambiguous even if this decision will be held.
+		if len(reply.ToolCalls) > 0 {
+			for _, m := range messages {
+				if m.Role == "tool" && m.ToolCallID == reply.ToolCalls[0].ID {
+					return r.Finish(ctx, tx, "failed", "invalid_tool_call")
+				}
+			}
 		}
 		if paused {
 			data, err := json.Marshal(reply)
