@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ import (
 )
 
 var ErrExecutionUncertain = errors.New("Execution outcome is uncertain; Workload will not be executed again")
+var errNextUnavailable = errors.New("could not confirm the next Execution")
 
 type Config struct {
 	API              *workerapi.Client
@@ -149,16 +151,17 @@ func (node *Node) RunOnce(ctx context.Context) (claimed bool, returnedErr error)
 	// A claimed slot remains occupied until local cleanup AND its durable
 	// acknowledgement succeed. A completed result alone never frees capacity.
 	defer func() {
+		checkHandoff := errors.Is(returnedErr, errNextUnavailable)
 		// Expiry and cancellation end this Run, not unrelated Worker slots.
 		// Initial binding may race cancellation before heartbeats start.
 		if lease.RunScoped && returnedErr != nil {
-			if errors.Is(returnedErr, ErrWorkerLost) || cancelled(returnedErr) {
+			if checkHandoff || errors.Is(returnedErr, ErrWorkerLost) || cancelled(returnedErr) {
 				returnedErr = nil
 			} else if isLeaseConflict(returnedErr) && cancelled(node.config.API.Validate(ctx, *lease)) {
 				returnedErr = nil
 			}
 		}
-		cleanupErr := node.cleanup(*lease, sandboxID)
+		cleanupErr := node.cleanup(*lease, sandboxID, checkHandoff)
 		if cleanupErr != nil {
 			node.mu.Lock()
 			node.unsafe = cleanupErr
@@ -223,11 +226,11 @@ func (node *Node) runStep(ctx context.Context, lease workerapi.Lease, sandboxID 
 		}
 		if err == nil {
 			if lease.RunScoped {
-				err := node.supervisor.AcknowledgeResult(leaseCtx, sandboxsupervisor.AcknowledgeResultRequest{
-					RequestID: lease.ExecutionID, SandboxID: sandboxID, ExecutionID: lease.ExecutionID,
-				})
-				if err != nil {
-					return nil, errors.Join(ErrWorkerLost, err)
+				if err := node.acknowledge(leaseCtx, lease.ExecutionID, sandboxID); err != nil {
+					// The result is durable. End this Run through normal cleanup
+					// rather than executing another step with an uncertain snapshot.
+					log.Printf("Ending Run %s after local ACK failure: %v", lease.AgentRunID, err)
+					return nil, nil
 				}
 				return node.waitNext(monitor, lease, sandboxID)
 			}
@@ -279,25 +282,58 @@ func (node *Node) execute(ctx context.Context, lease workerapi.Lease, sandboxID 
 	}
 }
 
-// While the Control Plane is deciding, the same heartbeat and recovery
-// watchdog preserve authority over this Sandbox. No other slot polls it.
-func (node *Node) waitNext(m *leaseMonitor, lease workerapi.Lease, sandboxID string) (*workerapi.Lease, error) {
-	for {
-		next, err := node.config.API.Next(m.ctx, lease, sandboxID)
-		if err == nil {
-			if next.Done || next.Lease != nil {
-				return next.Lease, nil
-			}
-		} else if !workerapi.Retryable(err) && !isLeaseConflict(err) {
-			return nil, err
+// The local ACK has a fresh budget independent of the HTTPS report. Reserve
+// time for a retry even when the peer never closes the first connection.
+func (node *Node) acknowledge(ctx context.Context, id, sandbox string) error {
+	ctx, cancel := context.WithTimeout(ctx, node.config.ReportTimeout)
+	defer cancel()
+	ref := sandboxsupervisor.AcknowledgeResultRequest{RequestID: id, ExecutionID: id, SandboxID: sandbox}
+	const attempts = 3
+	for i := 1; ; i++ {
+		call, stop := context.WithTimeout(ctx, node.config.ReportTimeout/attempts)
+		err := node.supervisor.AcknowledgeResult(call, ref)
+		stop()
+		if i == attempts || !errors.Is(err, sandboxsupervisor.ErrAckUnavailable) {
+			return err
 		}
-		if err := pause(m.ctx, node.config.RetryInterval); err != nil {
-			return nil, err
+		if err := pause(ctx, node.config.RetryInterval); err != nil {
+			return err
 		}
 	}
 }
 
-func (node *Node) cleanup(lease workerapi.Lease, sandboxID string) error {
+// While the Control Plane is deciding, the same heartbeat and recovery
+// watchdog preserve authority over this Sandbox. No other slot polls it.
+func (node *Node) waitNext(m *leaseMonitor, lease workerapi.Lease, sandboxID string) (*workerapi.Lease, error) {
+	// Healthy "nothing yet" responses restart the communication budget.
+	// Heartbeats alone cannot keep a broken continuation channel alive.
+	var deadline time.Time
+	for {
+		if deadline.IsZero() {
+			deadline = time.Now().Add(node.config.ReportTimeout)
+		}
+		poll, cancel := context.WithDeadline(m.ctx, deadline)
+		next, err := node.config.API.Next(poll, lease, sandboxID)
+		cancel()
+		if err == nil {
+			if next.Done || next.Lease != nil {
+				return next.Lease, nil
+			}
+			deadline = time.Time{}
+		} else if !time.Now().Before(deadline) || (!workerapi.Retryable(err) && !isLeaseConflict(err)) {
+			return nil, errors.Join(errNextUnavailable, err)
+		}
+		delay := node.config.RetryInterval
+		if !deadline.IsZero() {
+			delay = min(delay, time.Until(deadline))
+		}
+		if err := pause(m.ctx, delay); err != nil {
+			return nil, errors.Join(errNextUnavailable, err)
+		}
+	}
+}
+
+func (node *Node) cleanup(lease workerapi.Lease, sandboxID string, checkHandoff bool) error {
 	ctx, cancel := context.WithTimeout(context.Background(), node.config.CleanupTimeout)
 	defer cancel()
 	if sandboxID != "" {
@@ -309,6 +345,25 @@ func (node *Node) cleanup(lease workerapi.Lease, sandboxID string) error {
 			return fmt.Errorf("Supervisor cleanup rejected: %s", response.Error.Code)
 		}
 	}
+	// Release the last known lease first. This orders cleanup against any
+	// still pending handoff. If its response was lost, the one reservation
+	// may already belong to the child in this same, now destroyed Sandbox.
+	if err := node.release(ctx, lease); err != nil || !checkHandoff {
+		return err
+	}
+	entries, err := node.config.API.Outstanding(ctx)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.Lease.AgentRunID == lease.AgentRunID && entry.SandboxID == sandboxID {
+			return node.release(ctx, entry.Lease)
+		}
+	}
+	return nil
+}
+
+func (node *Node) release(ctx context.Context, lease workerapi.Lease) error {
 	for {
 		err := node.config.API.Release(ctx, lease)
 		if err == nil {

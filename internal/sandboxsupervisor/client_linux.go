@@ -5,8 +5,11 @@ package sandboxsupervisor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
+	"syscall"
 )
 
 type Client struct{ socketPath string }
@@ -27,6 +30,8 @@ func (client *Client) GetExecutionResult(ctx context.Context, request GetExecuti
 	return response, err
 }
 
+var ErrAckUnavailable = errors.New("local result acknowledgement unavailable")
+
 // AcknowledgeResult releases the local snapshot after the Control Plane has
 // confirmed its durable copy. The Execution ID remains reserved.
 func (client *Client) AcknowledgeResult(ctx context.Context, request AcknowledgeResultRequest) error {
@@ -36,9 +41,19 @@ func (client *Client) AcknowledgeResult(ctx context.Context, request Acknowledge
 		Error  *ProtocolError            `json:"error"`
 	}
 	if err := client.exchange(ctx, request.RequestID, OperationAcknowledgeResult, ref, &response); err != nil {
+		// Retry only broken transport, never a malformed or mismatched reply.
+		var netErr net.Error
+		if ctx.Err() != nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+			errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
+			errors.Is(err, syscall.ECONNREFUSED) || errors.As(err, &netErr) && netErr.Timeout() {
+			return fmt.Errorf("%w: %w", ErrAckUnavailable, err)
+		}
 		return err
 	}
 	if response.Error != nil {
+		if response.Error.Code == ErrorCodeSandboxBusy || response.Error.Code == ErrorCodeResultNotReady {
+			return ErrAckUnavailable
+		}
 		return fmt.Errorf("acknowledge Execution Result: %s", response.Error.Code)
 	}
 	if response.Result == nil || *response.Result != ref {

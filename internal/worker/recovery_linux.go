@@ -266,7 +266,7 @@ func (node *Node) reconcileTerminals(ctx context.Context) error {
 		if owned {
 			continue
 		}
-		if err := node.cleanup(entry.Lease, entry.SandboxID); err != nil {
+		if err := node.cleanup(entry.Lease, entry.SandboxID, false); err != nil {
 			node.mu.Lock()
 			node.unsafe = err
 			node.mu.Unlock()

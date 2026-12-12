@@ -125,7 +125,7 @@ func (s *Store) renew(ctx context.Context, token, id string, generation int64, s
 	err = tx.QueryRow(ctx, `SELECT id,agent_run_id,generation,lease_expires_at,recovery_until,state
 	    FROM control_plane.executions
 	    WHERE id=$1 AND worker_id=$2 AND generation=$3 AND sandbox_id=$4
-	      AND NOT capacity_released AND NOT cleanup_unknown FOR UPDATE`,
+	      AND (NOT capacity_released OR state='completed') AND NOT cleanup_unknown FOR UPDATE`,
 		id, worker.ID, generation, sandboxID).Scan(&authority.Lease.ExecutionID,
 		&authority.Lease.AgentRunID, &authority.Lease.Generation, &authority.Lease.ExpiresAt,
 		&authority.RecoveryUntil, &authority.State)
@@ -141,7 +141,8 @@ func (s *Store) renew(ctx context.Context, token, id string, generation int64, s
 	}
 	switch authority.State {
 	case "completed":
-		// A successful report may have lost its reply. Never extend it.
+		// A report or handoff may have lost its reply. The old owner can
+		// observe completion even after a transfer, never extend it.
 		return authority, nil
 	case "cancelled":
 		return Authority{}, ErrCancelled

@@ -101,11 +101,7 @@ type GetExecutionResultResponse struct {
 	Error     *ProtocolError       `json:"error"`
 }
 
-type AcknowledgeResultRequest struct {
-	RequestID   string
-	SandboxID   string
-	ExecutionID string
-}
+type AcknowledgeResultRequest = GetExecutionResultRequest
 
 type ExecutePythonResult struct {
 	ExecutionID     string                  `json:"execution_id"`
