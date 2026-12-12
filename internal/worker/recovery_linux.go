@@ -32,10 +32,11 @@ type leaseMonitor struct {
 	lastContact   atomic.Int64
 }
 
-func (node *Node) maintainLease(ctx context.Context, lease workerapi.Lease, sandboxID string) (*leaseMonitor, error) {
+func (node *Node) maintainLease(ctx context.Context, lease workerapi.Lease, sandboxID string, first bool) (*leaseMonitor, error) {
 	initial, cancelInitial := context.WithTimeout(ctx, node.config.ReportTimeout)
 	defer cancelInitial()
-	for {
+	// Next transfers the binding in PostgreSQL. Only a new Sandbox needs it.
+	for first {
 		err := node.config.API.BindSandbox(initial, lease, sandboxID)
 		if err == nil {
 			break
@@ -53,6 +54,9 @@ func (node *Node) maintainLease(ctx context.Context, lease workerapi.Lease, sand
 		started = time.Now()
 		var err error
 		authority, err = node.config.API.Heartbeat(initial, lease, sandboxID)
+		if !first && isLeaseConflict(err) {
+			authority, err = node.recoverSandbox(initial, lease, sandboxID)
+		}
 		if err == nil {
 			break
 		}
@@ -82,6 +86,18 @@ func (node *Node) maintainLease(ctx context.Context, lease workerapi.Lease, sand
 	return monitor, nil
 }
 
+func (node *Node) recoverSandbox(ctx context.Context, lease workerapi.Lease, sandboxID string) (workerapi.Authority, error) {
+	inspection, err := node.supervisor.InspectSandbox(ctx, sandboxsupervisor.InspectSandboxRequest{RequestID: "inspect-" + sandboxID, SandboxID: sandboxID})
+	if err != nil || inspection.Error != nil || inspection.Result == nil || inspection.Result.SandboxID != sandboxID {
+		return workerapi.Authority{}, ErrWorkerLost
+	}
+	authority, err := node.config.API.Recover(ctx, lease, sandboxID)
+	if isLeaseConflict(err) {
+		return workerapi.Authority{}, ErrWorkerLost
+	}
+	return authority, err
+}
+
 func validAuthority(authority workerapi.Authority, lease workerapi.Lease) bool {
 	return authority.Lease.ExecutionID == lease.ExecutionID && authority.Lease.AgentRunID == lease.AgentRunID && authority.Lease.Generation == lease.Generation && !authority.ServerTime.IsZero() && (authority.State == "completed" || (authority.State == "leased" && authority.Lease.ExpiresAt.After(authority.ServerTime) && authority.RecoveryUntil.After(authority.Lease.ExpiresAt)))
 }
@@ -99,15 +115,8 @@ func (node *Node) heartbeatLoop(ctx context.Context, monitor *leaseMonitor, leas
 		next, err := node.config.API.Heartbeat(ctx, lease, sandboxID)
 		if isLeaseConflict(err) {
 			monitor.disconnected.Store(true)
-			inspection, inspectErr := node.supervisor.InspectSandbox(ctx, sandboxsupervisor.InspectSandboxRequest{RequestID: "inspect-" + sandboxID, SandboxID: sandboxID})
-			if ctx.Err() != nil && !errors.Is(context.Cause(monitor.ctx), ErrWorkerLost) {
-				return nil
-			}
-			if inspectErr != nil || inspection.Error != nil || inspection.Result == nil || inspection.Result.SandboxID != sandboxID {
-				return ErrWorkerLost
-			}
 			started = time.Now()
-			next, err = node.config.API.Recover(ctx, lease, sandboxID)
+			next, err = node.recoverSandbox(ctx, lease, sandboxID)
 		}
 		if ctx.Err() != nil {
 			if errors.Is(context.Cause(monitor.ctx), ErrWorkerLost) {
@@ -131,7 +140,12 @@ func (node *Node) heartbeatLoop(ctx context.Context, monitor *leaseMonitor, leas
 		monitor.lastContact.Store(started.Sub(monitor.clockOrigin).Nanoseconds())
 		if next.State == "completed" {
 			monitor.completed.Store(true)
-			monitor.watchdog.Stop()
+			// A lost /next response after a handoff is also bounded.
+			if lease.RunScoped {
+				monitor.watchdog.Reset(node.config.ReportTimeout)
+			} else {
+				monitor.watchdog.Stop()
+			}
 			monitor.disconnected.Store(false)
 			return nil
 		}

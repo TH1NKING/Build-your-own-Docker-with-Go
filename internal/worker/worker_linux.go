@@ -151,7 +151,7 @@ func (node *Node) RunOnce(ctx context.Context) (claimed bool, returnedErr error)
 	defer func() {
 		// Cancellation is a normal Run outcome. A conflict during initial
 		// binding can race the cancel transaction, before heartbeats start.
-		if lease.RunScoped && (cancelled(returnedErr) || isLeaseConflict(returnedErr) && cancelled(node.config.API.Validate(ctx, *lease))) {
+		if lease.RunScoped && (errors.Is(returnedErr, ErrWorkerLost) || cancelled(returnedErr) || isLeaseConflict(returnedErr) && cancelled(node.config.API.Validate(ctx, *lease))) {
 			returnedErr = nil
 		}
 		cleanupErr := node.cleanup(*lease, sandboxID)
@@ -185,7 +185,7 @@ func (node *Node) RunOnce(ctx context.Context) (claimed bool, returnedErr error)
 }
 
 func (node *Node) runStep(ctx context.Context, lease workerapi.Lease, sandboxID string, first bool) (next *workerapi.Lease, returnedErr error) {
-	monitor, err := node.maintainLease(ctx, lease, sandboxID)
+	monitor, err := node.maintainLease(ctx, lease, sandboxID, first)
 	if err != nil {
 		return nil, err
 	}

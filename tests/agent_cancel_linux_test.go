@@ -148,3 +148,34 @@ print(3)`, last.Content)
 	}
 	lab.cleaned(t)
 }
+
+func TestWorkerExecutionAgentWorkerLost(t *testing.T) {
+	lab := newAgentLab(t, func(r modelsim.Request) modelsim.Reply {
+		if r.Messages[len(r.Messages)-1].Content == "pause" {
+			return pythonReply("sleep", "import time; time.sleep(30)", "")
+		}
+		return sumScenario(r)
+	}, "--lease-duration=650ms", "--recovery-window=1100ms")
+	lab.startWorker()
+	c := createConversation(t, lab.api)
+	run := submitMessage(t, c, "pause")
+	lab.running(t, run.ID)
+	if err := lab.process.Signal(syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	waitForState(t, lab.api, run.ID, "recovering")
+	end := waitForState(t, lab.api, run.ID, "failed")
+	if end.Reason != "worker_lost" || end.Attempts != 1 || end.ToolCalls != 1 {
+		t.Fatalf("worker loss: %+v", end)
+	}
+	if err := lab.process.Signal(syscall.SIGCONT); err != nil {
+		t.Fatal(err)
+	}
+	lab.cleaned(t)
+	replacement := submitMessage(t, c, "[8,9]")
+	waitForState(t, lab.api, replacement.ID, "succeeded")
+	if answer(t, c) != "总和为 17" {
+		t.Fatal("Worker did not recover for explicit replacement")
+	}
+	lab.cleaned(t)
+}

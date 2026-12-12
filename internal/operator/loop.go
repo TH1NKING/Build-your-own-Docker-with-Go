@@ -27,7 +27,7 @@ func (s *Server) Run(ctx context.Context) {
 		r, err := s.advance(ctx)
 		if err == nil && r.ID != "" {
 			calls.Go(func() {
-				if err := s.decide(ctx, r); err != nil && ctx.Err() == nil {
+				if err := s.decide(ctx, r); err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
 					log.Print("Agent Run decision was interrupted by a database error")
 				}
 			})

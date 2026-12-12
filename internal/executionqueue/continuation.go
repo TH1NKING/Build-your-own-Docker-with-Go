@@ -92,8 +92,8 @@ func (s *Store) Next(ctx context.Context, token, id string, generation int64, sa
 		return next, databaseError(ctx)
 	}
 	err = tx.QueryRow(ctx, `SELECT generation,lease_expires_at FROM control_plane.executions
-        WHERE id=$1 AND worker_id=$2 AND sandbox_id=$3 AND state='leased' AND result IS NULL
-        AND lease_expires_at>clock_timestamp() AND NOT capacity_released`, child, worker.ID, sandboxID).Scan(&lease.Generation, &lease.ExpiresAt)
+        WHERE id=$1 AND worker_id=$2 AND sandbox_id=$3 AND state IN ('leased','recovering') AND result IS NULL
+        AND recovery_until>clock_timestamp() AND NOT capacity_released`, child, worker.ID, sandboxID).Scan(&lease.Generation, &lease.ExpiresAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Continuation{Done: true}, nil
 	}

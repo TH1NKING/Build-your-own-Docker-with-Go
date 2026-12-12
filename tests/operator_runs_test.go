@@ -3,6 +3,7 @@ package workspace_test
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -15,10 +16,78 @@ import (
 )
 
 type observedRun struct {
+	BudgetNS          int64 `json:"budget_ns"`
 	ID, State, Reason string
 	Attempts          int
 	ToolCalls         int   `json:"tool_calls"`
 	ExecutionNS       int64 `json:"execution_ns"`
+}
+
+func TestOperatorCompetingSubmissionsAndModelCancellation(t *testing.T) {
+	_, db := workerCredentialStore(t)
+	stopped := make(chan struct{}, 8)
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req modelsim.Request
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"partial\"}}]}\n\n")
+		_ = http.NewResponseController(w).Flush()
+		select {
+		case <-r.Context().Done():
+			stopped <- struct{}{}
+		case <-time.After(8 * time.Second):
+			t.Error("the provider request was not cancelled")
+		}
+	}))
+	t.Cleanup(provider.Close)
+	api, _ := startOperator(t, buildControlPlane(t), db, provider.URL)
+	c := createConversation(t, api)
+	const contenders = 8
+	responses := make(chan int, contenders)
+	begin := make(chan struct{})
+	for i := range contenders {
+		go func() {
+			<-begin
+			resp, err := http.Post(c+"/messages", "application/json", strings.NewReader(fmt.Sprintf(`{"content":"input %d"}`, i)))
+			if err != nil {
+				t.Error(err)
+				responses <- 0
+				return
+			}
+			resp.Body.Close()
+			responses <- resp.StatusCode
+		}()
+	}
+	close(begin)
+	status := map[int]int{}
+	for range contenders {
+		status[<-responses]++
+	}
+	if status[202] != 1 || status[409] != contenders-1 {
+		t.Fatalf("concurrent admission: %v", status)
+	}
+	var runs []observedRun
+	operatorRequest(t, "GET", c+"/runs", "", 200, &runs)
+	if len(runs) != 1 || runs[0].BudgetNS != (10*time.Minute).Nanoseconds() {
+		t.Fatalf("submitted runs: %+v", runs)
+	}
+	id := runs[0].ID
+	readEvents(t, api, id, 0, "delta")
+	operatorRequest(t, "POST", api+"/runs/"+id+"/cancel", "{}", 200, nil)
+	select {
+	case <-stopped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("model transport remained open")
+	}
+	waitForState(t, api, id, "cancelled")
+	var messages []struct{ Role string }
+	operatorRequest(t, "GET", c+"/messages", "", 200, &messages)
+	if len(messages) != 1 || messages[0].Role != "user" {
+		t.Fatalf("rejected or provisional input persisted: %+v", messages)
+	}
 }
 
 func createConversation(t *testing.T, api string) string {
