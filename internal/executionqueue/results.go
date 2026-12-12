@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/agentrun"
 	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/sandboxsupervisor"
 	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/workercredential"
 	"github.com/jackc/pgx/v5"
@@ -50,6 +51,16 @@ func (s *Store) transition(ctx context.Context, token, id string, generation int
 	worker, err := workercredential.AuthenticateTx(ctx, tx, token)
 	if err != nil {
 		return err
+	}
+	// Cancellation takes the Run lock first. Use the same order here.
+	// Standalone queue entries have no Agent Step or Run to update.
+	var run agentrun.Run
+	if result != nil {
+		run, err = agentrun.Scan(tx.QueryRow(ctx, `SELECT `+agentrun.Columns+` FROM control_plane.agent_runs
+            WHERE id=(SELECT run_id FROM control_plane.agent_steps WHERE execution_id=$1) FOR UPDATE`, id))
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return databaseError(ctx)
+		}
 	}
 	var owner, state string
 	var current int64
@@ -125,6 +136,14 @@ func (s *Store) transition(ctx context.Context, token, id string, generation int
 	}
 	if tag.RowsAffected() != 1 {
 		return ErrLease
+	}
+	if run.ID != "" {
+		if run.ExecutionID != id || run.FinishedAt != nil {
+			return ErrLease
+		}
+		if err := run.RecordResult(ctx, tx, *result); err != nil {
+			return databaseError(ctx)
+		}
 	}
 	if tx.Commit(ctx) != nil {
 		return databaseError(ctx)

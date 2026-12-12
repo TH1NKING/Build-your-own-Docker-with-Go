@@ -2,67 +2,17 @@ package operator
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
 	"time"
 
+	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/agentrun"
 	"github.com/jackc/pgx/v5"
 )
 
-type Run struct {
-	BudgetNS         int64      `json:"budget_ns"`
-	ExecutionNS      int64      `json:"execution_ns"`
-	ID               string     `json:"id"`
-	ConversationID   string     `json:"conversation_id"`
-	InputID          int64      `json:"input_id"`
-	AnswerID         *int64     `json:"answer_id,omitempty"`
-	State            string     `json:"state"`
-	Reason           string     `json:"reason,omitempty"`
-	Attempts         int        `json:"attempts"`
-	ToolCalls        int        `json:"tool_calls"`
-	ExecutionID      string     `json:"execution_id,omitempty"`
-	DecisionAttempts int        `json:"-"`
-	CreatedAt        time.Time  `json:"created_at"`
-	FinishedAt       *time.Time `json:"finished_at,omitempty"`
-}
-
-const runColumns = `budget_ns,execution_ns,id,conversation_id,input_id,answer_id,state,reason,attempts,tool_calls,COALESCE(execution_id,''),decision_attempts,created_at,finished_at`
-
-func readRun(row pgx.Row) (Run, error) {
-	var r Run
-	err := row.Scan(&r.BudgetNS, &r.ExecutionNS, &r.ID, &r.ConversationID, &r.InputID, &r.AnswerID, &r.State, &r.Reason,
-		&r.Attempts, &r.ToolCalls, &r.ExecutionID, &r.DecisionAttempts, &r.CreatedAt, &r.FinishedAt)
-	return r, err
-}
-
-type event struct {
-	ExecutionNS int64     `json:"execution_ns,omitempty"`
-	ExecutionID string    `json:"execution_id,omitempty"`
-	Type        string    `json:"type"`
-	RunID       string    `json:"run_id"`
-	State       string    `json:"state"`
-	At          time.Time `json:"at"`
-	Attempt     int       `json:"attempt,omitempty"`
-	Reason      string    `json:"reason,omitempty"`
-	Text        string    `json:"text,omitempty"`
-	AnswerID    *int64    `json:"answer_id,omitempty"`
-}
-
-func (r Run) emit(ctx context.Context, tx pgx.Tx, e event) error {
-	e.RunID, e.State, e.Attempt = r.ID, r.State, r.Attempts
-	e.At = time.Now().UTC()
-	e.ExecutionNS = r.ExecutionNS
-	e.Reason, e.AnswerID = r.Reason, r.AnswerID
-	data, err := json.Marshal(e)
-	if err != nil {
-		return err
-	}
-	_, err = tx.Exec(ctx, `INSERT INTO control_plane.agent_run_events(run_id,payload) VALUES ($1,$2)`, r.ID, data)
-	return err
-}
+type Run = agentrun.Run
 
 func (s *Server) admit(w http.ResponseWriter, req *http.Request, content string) {
 	ctx, cid := req.Context(), req.PathValue("id")
@@ -91,12 +41,12 @@ func (s *Server) admit(w http.ResponseWriter, req *http.Request, content string)
 				return err
 			}
 		}
-		run, err = readRun(tx.QueryRow(ctx, `INSERT INTO control_plane.agent_runs(conversation_id,input_id,budget_ns)
-            VALUES($1,$2,$3) RETURNING `+runColumns, cid, id, s.budget.Nanoseconds()))
+		run, err = agentrun.Scan(tx.QueryRow(ctx, `INSERT INTO control_plane.agent_runs(conversation_id,input_id,budget_ns)
+            VALUES($1,$2,$3) RETURNING `+agentrun.Columns, cid, id, s.budget.Nanoseconds()))
 		if err != nil {
 			return err
 		}
-		return run.emit(ctx, tx, event{Type: "submitted"})
+		return run.Emit(ctx, tx, agentrun.Event{Type: "submitted"})
 	})
 	if errors.Is(err, busy) {
 		fail(w, 409, "conversation_busy")
@@ -106,7 +56,7 @@ func (s *Server) admit(w http.ResponseWriter, req *http.Request, content string)
 }
 
 func (s *Server) run(w http.ResponseWriter, req *http.Request) {
-	r, err := readRun(s.db.QueryRow(req.Context(), `SELECT `+runColumns+` FROM control_plane.agent_runs WHERE id=$1`, req.PathValue("id")))
+	r, err := agentrun.Scan(s.db.QueryRow(req.Context(), `SELECT `+agentrun.Columns+` FROM control_plane.agent_runs WHERE id=$1`, req.PathValue("id")))
 	result(w, 200, r, err)
 }
 
@@ -115,11 +65,11 @@ func (s *Server) run(w http.ResponseWriter, req *http.Request) {
 func (s *Server) cancel(w http.ResponseWriter, req *http.Request) {
 	ctx, id := req.Context(), req.PathValue("id")
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
-		r, err := readRun(tx.QueryRow(ctx, `SELECT `+runColumns+` FROM control_plane.agent_runs WHERE id=$1 FOR UPDATE`, id))
+		r, err := agentrun.Scan(tx.QueryRow(ctx, `SELECT `+agentrun.Columns+` FROM control_plane.agent_runs WHERE id=$1 FOR UPDATE`, id))
 		if err != nil || r.FinishedAt != nil {
 			return err
 		}
-		return r.finish(ctx, tx, "cancelled", "operator_cancelled")
+		return r.Finish(ctx, tx, "cancelled", "operator_cancelled")
 	})
 	if err != nil {
 		result(w, 200, nil, err)
@@ -132,7 +82,7 @@ func (s *Server) cancel(w http.ResponseWriter, req *http.Request) {
 }
 
 func (s *Server) runs(w http.ResponseWriter, req *http.Request) {
-	rows, err := s.db.Query(req.Context(), `SELECT `+runColumns+` FROM control_plane.agent_runs WHERE conversation_id=$1 ORDER BY input_id`, req.PathValue("id"))
+	rows, err := s.db.Query(req.Context(), `SELECT `+agentrun.Columns+` FROM control_plane.agent_runs WHERE conversation_id=$1 ORDER BY input_id`, req.PathValue("id"))
 	if err != nil {
 		fail(w, 503, "database_unavailable")
 		return

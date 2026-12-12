@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/executionqueue"
+	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/agentrun"
 	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/model"
 	"github.com/jackc/pgx/v5"
 )
@@ -53,7 +53,7 @@ func (s *Server) Run(ctx context.Context) {
 func (s *Server) advance(ctx context.Context) (Run, error) {
 	var next Run
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
-		r, err := readRun(tx.QueryRow(ctx, `SELECT `+runColumns+` FROM control_plane.agent_runs
+		r, err := agentrun.Scan(tx.QueryRow(ctx, `SELECT `+agentrun.Columns+` FROM control_plane.agent_runs
             WHERE finished_at IS NULL AND (
               (state IN ('pending','model') AND next_attempt_at<=clock_timestamp()) OR
               EXISTS (SELECT 1 FROM control_plane.run_executions e WHERE e.id=agent_runs.execution_id
@@ -64,7 +64,7 @@ func (s *Server) advance(ctx context.Context) (Run, error) {
 			return err
 		}
 		if r.State != "pending" && r.State != "model" {
-			return r.observe(ctx, tx)
+			return observe(ctx, tx, r)
 		}
 		if r.ExecutionID != "" {
 			var lost bool
@@ -72,11 +72,11 @@ func (s *Server) advance(ctx context.Context) (Run, error) {
 				return err
 			}
 			if lost {
-				return r.finish(ctx, tx, "failed", "worker_lost")
+				return r.Finish(ctx, tx, "failed", "worker_lost")
 			}
 		}
 		if r.Attempts >= 12 || r.DecisionAttempts >= 3 {
-			return r.finish(ctx, tx, "failed", "model_attempt_limit")
+			return r.Finish(ctx, tx, "failed", "model_attempt_limit")
 		}
 		// Reserve the attempt before sending. If the process dies mid-stream,
 		// the next Control Plane may resume after the original request deadline.
@@ -89,7 +89,7 @@ func (s *Server) advance(ctx context.Context) (Run, error) {
 			return err
 		}
 		next = r
-		return r.emit(ctx, tx, event{Type: "model_started"})
+		return r.Emit(ctx, tx, agentrun.Event{Type: "model_started"})
 	})
 	return next, err
 }
@@ -160,7 +160,7 @@ func (s *Server) decide(ctx context.Context, r Run) error {
 		pending.Reset()
 		last = time.Now()
 		// Losing a provisional update must not discard a completed decision.
-		_ = s.duringAttempt(request, r, func(tx pgx.Tx) error { return r.emit(request, tx, event{Type: "delta", Text: text}) })
+		_ = s.duringAttempt(request, r, func(tx pgx.Tx) error { return r.Emit(request, tx, agentrun.Event{Type: "delta", Text: text}) })
 	}
 	reply, modelErr := s.provider.Complete(request, messages, tools, func(text string) {
 		pending.WriteString(text)
@@ -174,7 +174,7 @@ func (s *Server) decide(ctx context.Context, r Run) error {
 			var retry *model.RetryableError
 			if errors.As(modelErr, &retry) {
 				if r.Attempts >= 12 || r.DecisionAttempts >= 3 {
-					return r.finish(ctx, tx, "failed", "model_attempt_limit")
+					return r.Finish(ctx, tx, "failed", "model_attempt_limit")
 				}
 				delay := max(time.Duration(r.DecisionAttempts)*250*time.Millisecond, retry.RetryAfter)
 				_, err := tx.Exec(ctx, `UPDATE control_plane.agent_runs SET state='pending',
@@ -183,33 +183,21 @@ func (s *Server) decide(ctx context.Context, r Run) error {
 					return err
 				}
 				r.State = "pending"
-				return r.emit(ctx, tx, event{Type: "model_retry"})
+				return r.Emit(ctx, tx, agentrun.Event{Type: "model_retry"})
 			}
 			if errors.Is(modelErr, model.ErrProtocol) {
-				return r.finish(ctx, tx, "failed", "model_protocol")
+				return r.Finish(ctx, tx, "failed", "model_protocol")
 			}
-			return r.finish(ctx, tx, "failed", "model_rejected")
+			return r.Finish(ctx, tx, "failed", "model_rejected")
 		}
 		if len(reply.ToolCalls) > 0 {
-			return r.dispatch(ctx, tx, reply)
+			return dispatch(ctx, tx, r, reply)
 		}
 		err := tx.QueryRow(ctx, `INSERT INTO control_plane.messages(conversation_id,role,content)
             VALUES($1,'assistant',$2) RETURNING id`, r.ConversationID, reply.Content).Scan(&r.AnswerID)
 		if err != nil {
 			return err
 		}
-		return r.finish(ctx, tx, "succeeded", "")
+		return r.Finish(ctx, tx, "succeeded", "")
 	})
-}
-
-func (r Run) finish(ctx context.Context, tx pgx.Tx, state, reason string) error {
-	if err := executionqueue.FinishRunTx(ctx, tx, r.ID); err != nil {
-		return err
-	}
-	r.State, r.Reason = state, reason
-	_, err := tx.Exec(ctx, `UPDATE control_plane.agent_runs SET state=$2,reason=$3,answer_id=$4,finished_at=clock_timestamp(),execution_ns=$5 WHERE id=$1`, r.ID, state, reason, r.AnswerID, r.ExecutionNS)
-	if err != nil {
-		return err
-	}
-	return r.emit(ctx, tx, event{Type: "finished"})
 }
