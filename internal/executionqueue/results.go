@@ -83,6 +83,9 @@ func (s *Store) transition(ctx context.Context, token, id string, generation int
 	if json.Unmarshal(workload, &e) != nil {
 		return databaseError(ctx)
 	}
+	if wall := result.ResourceUsage.WallNS; wall < 0 || (e.RemainingNS > 0 && (wall == 0 || wall > e.RemainingNS)) {
+		return ErrInvalid
+	}
 	if result.OutputError != "" {
 		if len(e.OutputPaths) == 0 {
 			return ErrInvalid

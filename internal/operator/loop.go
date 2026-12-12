@@ -197,7 +197,7 @@ func (r Run) finish(ctx context.Context, tx pgx.Tx, state, reason string) error 
 		return err
 	}
 	r.State, r.Reason = state, reason
-	_, err := tx.Exec(ctx, `UPDATE control_plane.agent_runs SET state=$2,reason=$3,answer_id=$4,finished_at=clock_timestamp() WHERE id=$1`, r.ID, state, reason, r.AnswerID)
+	_, err := tx.Exec(ctx, `UPDATE control_plane.agent_runs SET state=$2,reason=$3,answer_id=$4,finished_at=clock_timestamp(),execution_ns=$5 WHERE id=$1`, r.ID, state, reason, r.AnswerID, r.ExecutionNS)
 	if err != nil {
 		return err
 	}

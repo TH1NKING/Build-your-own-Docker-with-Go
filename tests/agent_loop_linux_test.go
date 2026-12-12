@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/TH1NKING/Build-your-own-Docker-with-Go/tests/modelsim"
 )
@@ -40,6 +41,61 @@ with open("numbers.json") as f:
 	default:
 		return modelsim.Reply{Status: 400}
 	}
+}
+
+func TestWorkerExecutionAgentBudget(t *testing.T) {
+	const budget = 1200 * time.Millisecond
+	lab := newAgentLab(t, func(r modelsim.Request) modelsim.Reply {
+		last := r.Messages[len(r.Messages)-1]
+		if last.Role == "user" {
+			reply := pythonReply("first", "import time; time.sleep(0.12); print(1)", "")
+			// Provider latency alone exceeds the Run's Execution budget.
+			reply.Delay = budget + 50*time.Millisecond
+			return reply
+		}
+		res, ok := resultFromRequest(r)
+		if !ok {
+			return modelsim.Reply{Status: 400}
+		}
+		if last.ToolCallID == "first" && res.ExitCode == 0 {
+			return pythonReply("failed", "import time; time.sleep(0.12); raise ValueError('correct me')", "")
+		}
+		if last.ToolCallID == "failed" && res.ExitCode != 0 {
+			return pythonReply("long", "import time; time.sleep(4)", "")
+		}
+		return modelsim.Reply{Content: "unexpected extra decision"}
+	}, "--run-execution-budget="+budget.String())
+	lab.startWorker()
+	run := submitMessage(t, createConversation(t, lab.api), "three timed executions")
+	end := waitForState(t, lab.api, run.ID, "failed")
+	if end.Reason != "execution_time_limit" || end.ToolCalls != 3 || end.Attempts != 3 || end.ExecutionNS != budget.Nanoseconds() {
+		t.Fatalf("cumulative Execution budget: %+v", end)
+	}
+	var elapsed []time.Duration
+	events := readEvents(t, lab.api, run.ID, 0, "")
+	for _, e := range events {
+		if e.Type != "result" {
+			continue
+		}
+		var result struct {
+			Reason string `json:"terminal_reason"`
+			Usage  struct {
+				WallNS int64 `json:"wall_ns"`
+			} `json:"resource_usage"`
+		}
+		if err := json.Unmarshal([]byte(e.Text), &result); err != nil {
+			t.Fatal(err)
+		}
+		elapsed = append(elapsed, time.Duration(result.Usage.WallNS))
+		if len(elapsed) == 3 && result.Reason != "timed_out" {
+			t.Fatalf("remaining time was not enforced: %s", result.Reason)
+		}
+	}
+	if len(elapsed) != 3 || elapsed[0] < 120*time.Millisecond || elapsed[1] < 120*time.Millisecond || elapsed[0]+elapsed[1]+elapsed[2] != budget || events[len(events)-1].Reason != end.Reason {
+		t.Fatalf("missing charge or terminal reason: %v", elapsed)
+	}
+	t.Logf("charges for success, failure, time limit: %v", elapsed)
+	lab.cleaned(t)
 }
 
 func TestWorkerExecutionAgentLoop(t *testing.T) {

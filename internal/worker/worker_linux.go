@@ -200,7 +200,7 @@ func (node *Node) runStep(ctx context.Context, lease workerapi.Lease, sandboxID 
 	}
 	response, executionErr := node.supervisor.ExecutePython(leaseCtx, sandboxsupervisor.ExecutePythonRequest{
 		RequestID: "execute-" + lease.ExecutionID, SandboxID: sandboxID, ExecutionID: lease.ExecutionID,
-		Source: lease.Source, Stdin: lease.Stdin, OutputPaths: lease.OutputPaths,
+		Source: lease.Source, Stdin: lease.Stdin, OutputPaths: lease.OutputPaths, RemainingNS: lease.RemainingNS,
 	})
 	result := response.Result
 	if executionErr != nil || (response.Error != nil && response.Error.Code == sandboxsupervisor.ErrorCodeExecutionExists) {

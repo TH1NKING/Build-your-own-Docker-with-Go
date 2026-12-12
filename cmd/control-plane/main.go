@@ -34,6 +34,7 @@ func run(arguments []string) error {
 	flags.SetOutput(io.Discard)
 	listen := flags.String("listen", "127.0.0.1:8443", "loopback IP and port for the Worker HTTPS API")
 	operatorListen := flags.String("operator-listen", "", "optional loopback IP and port for the private Operator API")
+	runBudget := flags.Duration("run-execution-budget", 10*time.Minute, "cumulative Execution wall time for a new Agent Run")
 	certFile := flags.String("tls-cert", "", "PEM server certificate")
 	keyFile := flags.String("tls-key", "", "PEM server private key")
 	leaseDuration := flags.Duration("lease-duration", 2*time.Minute, "duration granted to one Execution")
@@ -53,6 +54,9 @@ func run(arguments []string) error {
 	}
 	if *operatorListen != "" && !loopback(*operatorListen) {
 		return errors.New("--operator-listen must use a loopback IP and valid port")
+	}
+	if *runBudget <= 0 {
+		return errors.New("--run-execution-budget must be positive")
 	}
 	if *certFile == "" || *keyFile == "" {
 		return errors.New("--tls-cert and --tls-key are required")
@@ -119,7 +123,7 @@ func run(arguments []string) error {
 			return errors.New("cannot bind loopback Operator API listener")
 		}
 		defer local.Close()
-		app := operator.New(db, provider)
+		app := operator.New(db, provider, *runBudget)
 		loopCtx, stopLoop := context.WithCancel(ctx)
 		done := make(chan struct{})
 		go func() { defer close(done); app.Run(loopCtx) }()

@@ -17,6 +17,7 @@ import (
 )
 
 type Server struct {
+	budget   time.Duration
 	provider *model.Client
 	db       *pgxpool.Pool
 }
@@ -35,8 +36,8 @@ type Message struct {
 	CreatedAt      time.Time `json:"created_at"`
 }
 
-func New(db *pgxpool.Pool, provider *model.Client) *Server {
-	return &Server{db: db, provider: provider}
+func New(db *pgxpool.Pool, provider *model.Client, budget time.Duration) *Server {
+	return &Server{db: db, provider: provider, budget: budget}
 }
 
 func (s *Server) Handler() http.Handler {

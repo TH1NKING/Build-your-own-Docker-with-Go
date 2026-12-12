@@ -17,6 +17,7 @@ var (
 )
 
 type Execution struct {
+	RemainingNS int64    `json:"remaining_ns,omitempty"`
 	PreviousID  string   `json:"-"`
 	RunScoped   bool     `json:"run_scoped,omitempty"`
 	ExecutionID string   `json:"execution_id"`
@@ -27,6 +28,7 @@ type Execution struct {
 }
 
 type Lease struct {
+	RemainingNS int64     `json:"remaining_ns,omitempty"`
 	RunScoped   bool      `json:"run_scoped,omitempty"`
 	ExecutionID string    `json:"execution_id"`
 	AgentRunID  string    `json:"agent_run_id"`

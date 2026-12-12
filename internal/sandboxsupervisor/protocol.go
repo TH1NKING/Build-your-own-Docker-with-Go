@@ -71,6 +71,7 @@ type InspectSandboxResult struct {
 }
 
 type ExecutePythonRequest struct {
+	RemainingNS int64
 	RequestID   string
 	SandboxID   string
 	ExecutionID string
@@ -140,6 +141,7 @@ const (
 )
 
 type ExecutionResourceUsage struct {
+	WallNS              int64  `json:"wall_ns,omitempty"`
 	OOMEvents           uint64 `json:"oom_events"`
 	PIDLimitEvents      uint64 `json:"pid_limit_events"`
 	CPUUsec             uint64 `json:"cpu_usec"`

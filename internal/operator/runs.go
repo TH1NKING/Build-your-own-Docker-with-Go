@@ -14,6 +14,8 @@ import (
 )
 
 type Run struct {
+	BudgetNS         int64      `json:"budget_ns"`
+	ExecutionNS      int64      `json:"execution_ns"`
 	ID               string     `json:"id"`
 	ConversationID   string     `json:"conversation_id"`
 	InputID          int64      `json:"input_id"`
@@ -28,16 +30,17 @@ type Run struct {
 	FinishedAt       *time.Time `json:"finished_at,omitempty"`
 }
 
-const runColumns = `id,conversation_id,input_id,answer_id,state,reason,attempts,tool_calls,COALESCE(execution_id,''),decision_attempts,created_at,finished_at`
+const runColumns = `budget_ns,execution_ns,id,conversation_id,input_id,answer_id,state,reason,attempts,tool_calls,COALESCE(execution_id,''),decision_attempts,created_at,finished_at`
 
 func readRun(row pgx.Row) (Run, error) {
 	var r Run
-	err := row.Scan(&r.ID, &r.ConversationID, &r.InputID, &r.AnswerID, &r.State, &r.Reason,
+	err := row.Scan(&r.BudgetNS, &r.ExecutionNS, &r.ID, &r.ConversationID, &r.InputID, &r.AnswerID, &r.State, &r.Reason,
 		&r.Attempts, &r.ToolCalls, &r.ExecutionID, &r.DecisionAttempts, &r.CreatedAt, &r.FinishedAt)
 	return r, err
 }
 
 type event struct {
+	ExecutionNS int64     `json:"execution_ns,omitempty"`
 	ExecutionID string    `json:"execution_id,omitempty"`
 	Type        string    `json:"type"`
 	RunID       string    `json:"run_id"`
@@ -52,6 +55,7 @@ type event struct {
 func (r Run) emit(ctx context.Context, tx pgx.Tx, e event) error {
 	e.RunID, e.State, e.Attempt = r.ID, r.State, r.Attempts
 	e.At = time.Now().UTC()
+	e.ExecutionNS = r.ExecutionNS
 	e.Reason, e.AnswerID = r.Reason, r.AnswerID
 	data, err := json.Marshal(e)
 	if err != nil {
@@ -75,8 +79,8 @@ func (s *Server) admit(w http.ResponseWriter, req *http.Request, content string)
              WHERE id=$1 AND title=''`, req.PathValue("id"), content); err != nil {
 			return err
 		}
-		run, err = readRun(tx.QueryRow(ctx, `INSERT INTO control_plane.agent_runs(conversation_id,input_id)
-            VALUES($1,$2) RETURNING `+runColumns, req.PathValue("id"), id))
+		run, err = readRun(tx.QueryRow(ctx, `INSERT INTO control_plane.agent_runs(conversation_id,input_id,budget_ns)
+            VALUES($1,$2,$3) RETURNING `+runColumns, req.PathValue("id"), id, s.budget.Nanoseconds()))
 		if err != nil {
 			return err
 		}

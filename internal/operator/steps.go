@@ -28,6 +28,7 @@ func (r Run) dispatch(ctx context.Context, tx pgx.Tx, reply model.Message) error
 		return r.finish(ctx, tx, "failed", "attachments_unavailable")
 	}
 	e.RunScoped, e.PreviousID = true, previous
+	e.RemainingNS = r.BudgetNS - r.ExecutionNS
 	if err = executionqueue.EnqueueTx(ctx, tx, e); errors.Is(err, executionqueue.ErrInvalid) {
 		return r.finish(ctx, tx, "failed", "invalid_tool_call")
 	} else if err != nil {
@@ -84,6 +85,7 @@ func (r Run) observe(ctx context.Context, tx pgx.Tx) error {
 		if err != nil {
 			return err
 		}
+		r.ExecutionNS += outcome.ResourceUsage.WallNS
 		_, err = tx.Exec(ctx, `UPDATE control_plane.agent_steps SET tool_result=$2 WHERE execution_id=$1`, r.ExecutionID, summary)
 		if err != nil {
 			return err
@@ -92,8 +94,11 @@ func (r Run) observe(ctx context.Context, tx pgx.Tx) error {
 		if err := r.emit(ctx, tx, event{Type: "result", ExecutionID: r.ExecutionID, Text: string(summary)}); err != nil {
 			return err
 		}
+		if r.ExecutionNS >= r.BudgetNS {
+			return r.finish(ctx, tx, "failed", "execution_time_limit")
+		}
 	}
-	_, err = tx.Exec(ctx, `UPDATE control_plane.agent_runs SET state=$2,next_attempt_at=clock_timestamp() WHERE id=$1`, r.ID, r.State)
+	_, err = tx.Exec(ctx, `UPDATE control_plane.agent_runs SET state=$2,execution_ns=$3,next_attempt_at=clock_timestamp() WHERE id=$1`, r.ID, r.State, r.ExecutionNS)
 	return err
 }
 

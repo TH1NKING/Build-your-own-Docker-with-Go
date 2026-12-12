@@ -106,7 +106,7 @@ func (s *Store) Next(ctx context.Context, token, id string, generation int64, sa
 func leaseFor(raw []byte) (Lease, error) {
 	var e Execution
 	err := json.Unmarshal(raw, &e)
-	return Lease{ExecutionID: e.ExecutionID, AgentRunID: e.AgentRunID, Source: e.Source, Stdin: e.Stdin, OutputPaths: e.OutputPaths, RunScoped: e.RunScoped}, err
+	return Lease{ExecutionID: e.ExecutionID, AgentRunID: e.AgentRunID, Source: e.Source, Stdin: e.Stdin, OutputPaths: e.OutputPaths, RunScoped: e.RunScoped, RemainingNS: e.RemainingNS}, err
 }
 
 // FinishRunTx closes queued and active work in the terminal Run transaction.
