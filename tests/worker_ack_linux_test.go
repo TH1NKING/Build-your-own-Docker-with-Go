@@ -152,13 +152,15 @@ func interceptSupervisor(t *testing.T, upstream string, send func(net.Conn, stri
 // A healthy empty response resets the failure interval. A lost handoff
 // response must resolve to the same child or release that child's slot.
 func TestWorkerExecutionContinuationOutage(t *testing.T) {
-	for _, mode := range []string{"outage", "wait-and-retry", "lost-transfer", "unreachable-after-transfer"} {
+	for _, mode := range []string{"outage", "stall", "wait-and-retry", "reconnect", "lost-transfer", "unreachable-after-transfer"} {
 		t.Run(mode, func(t *testing.T) {
 			fixture, identity := installedSandboxExecutionFixture(t)
 			t.Cleanup(startSandboxSupervisor(t, fixture, "--subuid-start", "200000", "--subgid-start", "300000", "--subid-count", "65536", "--cgroup-root", os.Getenv("SANDBOX_CGROUP_ROOT")))
 			ctx, cancel := context.WithTimeout(t.Context(), 9*time.Second)
 			defer cancel()
 			var polls, beats, reports atomic.Int32
+			var recoveries atomic.Int32
+			var offlineUntil atomic.Int64
 			var lost atomic.Bool
 			provider := modelsim.Handler(func(req modelsim.Request) modelsim.Reply {
 				reply := sumScenario(req)
@@ -174,17 +176,38 @@ func TestWorkerExecutionContinuationOutage(t *testing.T) {
 						if polls.Load() > 0 {
 							beats.Add(1)
 						}
+						if time.Now().UnixNano() < offlineUntil.Load() {
+							http.Error(w, "offline", 503)
+							return
+						}
+					case "/worker/v1/recover":
+						recoveries.Add(1)
 					case "/worker/v1/complete":
 						reports.Add(1)
 					case "/worker/v1/next":
 						n := polls.Add(1)
 						switch mode {
+						case "reconnect":
+							// Outlast the healthy reporting budget, but stay within
+							// the original Sandbox's lease plus recovery window.
+							if n == 1 {
+								offlineUntil.Store(time.Now().Add(1100 * time.Millisecond).UnixNano())
+							}
+							if time.Now().UnixNano() < offlineUntil.Load() {
+								http.Error(w, "offline", 503)
+								return
+							}
 						case "wait-and-retry":
 							if n%2 == 0 {
 								http.Error(w, "busy", 503)
 								return
 							}
-						case "outage":
+						case "outage", "stall":
+							if mode == "stall" && n > 1 {
+								_, _ = io.Copy(io.Discard, r.Body)
+								<-r.Context().Done()
+								return
+							}
 							http.Error(w, "unavailable", 503)
 							return
 						default:
@@ -228,10 +251,13 @@ func TestWorkerExecutionContinuationOutage(t *testing.T) {
 			if (mode == "lost-transfer" || mode == "unreachable-after-transfer") && !lost.Load() {
 				t.Fatal("test did not interrupt a committed handoff")
 			}
+			if mode == "reconnect" && recoveries.Load() == 0 {
+				t.Fatal("the original Sandbox was never recovered")
+			}
 			if capacity, err := p.worker.Capacity(ctx); err != nil || capacity.Occupied != 0 {
 				t.Fatalf("leaked reservation: %+v %v", capacity, err)
 			}
-			if mode == "outage" || mode == "unreachable-after-transfer" {
+			if mode == "outage" || mode == "stall" || mode == "unreachable-after-transfer" {
 				end := waitForState(t, p.api, run.ID, "failed")
 				if end.Reason != "worker_lost" || reports.Load() != 1 || end.ExecutionNS == 0 {
 					t.Fatalf("uncertain handoff: %+v", end)

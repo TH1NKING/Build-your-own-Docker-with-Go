@@ -305,30 +305,33 @@ func (node *Node) acknowledge(ctx context.Context, id, sandbox string) error {
 // While the Control Plane is deciding, the same heartbeat and recovery
 // watchdog preserve authority over this Sandbox. No other slot polls it.
 func (node *Node) waitNext(m *leaseMonitor, lease workerapi.Lease, sandboxID string) (*workerapi.Lease, error) {
-	// Healthy "nothing yet" responses restart the communication budget.
-	// Heartbeats alone cannot keep a broken continuation channel alive.
-	var deadline time.Time
+	// Only consecutive failures with a reachable control plane consume
+	// this budget. A full disconnect remains bounded by the lease watchdog.
+	remaining := node.config.ReportTimeout
 	for {
-		if deadline.IsZero() {
-			deadline = time.Now().Add(node.config.ReportTimeout)
-		}
-		poll, cancel := context.WithDeadline(m.ctx, deadline)
+		started := time.Now()
+		poll, cancel := context.WithTimeout(m.ctx, remaining)
 		next, err := node.config.API.Next(poll, lease, sandboxID)
 		cancel()
-		if err == nil {
+		switch {
+		case err == nil:
 			if next.Done || next.Lease != nil {
 				return next.Lease, nil
 			}
-			deadline = time.Time{}
-		} else if !time.Now().Before(deadline) || (!workerapi.Retryable(err) && !isLeaseConflict(err)) {
+			remaining = node.config.ReportTimeout
+		case !workerapi.Retryable(err) && !isLeaseConflict(err) && !errors.Is(err, context.DeadlineExceeded):
 			return nil, errors.Join(errNextUnavailable, err)
+		case remaining == node.config.ReportTimeout && !m.disconnected.Load() && reportUnavailable(err):
+			m.reportUnavailable()
 		}
-		delay := node.config.RetryInterval
-		if !deadline.IsZero() {
-			delay = min(delay, time.Until(deadline))
+		if waitErr := pause(m.ctx, node.config.RetryInterval); waitErr != nil {
+			return nil, errors.Join(errNextUnavailable, waitErr)
 		}
-		if err := pause(m.ctx, delay); err != nil {
-			return nil, errors.Join(errNextUnavailable, err)
+		if err != nil {
+			remaining -= m.reportingTime(started)
+			if remaining <= 0 {
+				return nil, errNextUnavailable
+			}
 		}
 	}
 }

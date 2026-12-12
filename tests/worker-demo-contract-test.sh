@@ -59,7 +59,7 @@ for mode in normal capacity recovery expiry all acceptance; do
     expect_rejected "$temporary/stale.log" "${required_tests[@]}"
   fi
   if [[ "$mode" == acceptance ]]; then
-    for missing in lost delayed silent invalid outage wait-and-retry lost-transfer unreachable-after-transfer 56 57 64; do
+    for missing in lost delayed silent invalid outage stall wait-and-retry reconnect lost-transfer unreachable-after-transfer 56 57 64; do
       grep -v "/$missing " "$temporary/complete.log" > "$temporary/stale.log"
       expect_rejected "$temporary/stale.log" "${required_tests[@]}"
     done
