@@ -18,6 +18,7 @@ func TestSandboxRunnerRequiresCompletePassingContracts(t *testing.T) {
 	}{
 		{"complete", "--- PASS: TestContract (0.01s)\nPASS\n", true},
 		{"zero-tests", "testing: warning: no tests to run\nPASS\n", false},
+		{"empty-child", "--- PASS: TestContract (0.01s)\ntesting: warning: no tests to run\nPASS\n", false},
 		{"missing-final-pass", "--- PASS: TestContract (0.01s)\n", false},
 		{"stale-contract", "--- PASS: TestOldContract (0.01s)\nPASS\n", false},
 		{"same-prefix", "--- PASS: TestContractOther (0.01s)\nPASS\n", false},
@@ -32,11 +33,46 @@ func TestSandboxRunnerRequiresCompletePassingContracts(t *testing.T) {
 				t.Fatal(err)
 			}
 			command := exec.Command("bash", "-c", `set -euo pipefail; source "$1"; sandbox_require_passed_tests "$2" TestContract`, "test", filepath.Join(repositoryRoot(t), "tests", "sandbox-test-result.sh"), logFile)
+			command.Env = append(os.Environ(), "SANDBOX_TEST_RUN=^TestContract$")
 			output, err := command.CombinedOutput()
 			if (err == nil) != test.pass {
 				t.Fatalf("pass=%t, want %t: %v\n%s", err == nil, test.pass, err, output)
 			}
 		})
+	}
+}
+
+func TestSandboxRunnerRequiresMatchingSubtest(t *testing.T) {
+	const parent = "TestSandboxRunnerRequiresCompletePassingContracts"
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Exercise Go's real parent-only PASS output as well as a successful child.
+	for _, test := range []struct {
+		selectChild string
+		checkChild  string
+		pass        bool
+	}{
+		{"^complete$", "^complete$", true},
+		{"^missing$", "^missing$", false},
+		{"^complete$", "^other$", false},
+		{"^complete$", "^complete$/^missing$", false},
+	} {
+		selector := "^" + parent + "$/"
+		log, err := exec.Command(binary, "-test.v", "-test.run="+selector+test.selectChild).CombinedOutput()
+		if err != nil || !strings.Contains(string(log), "--- PASS: "+parent+" (") {
+			t.Fatalf("expected a passing parent for %q: %v\n%s", test.selectChild, err, log)
+		}
+		logFile := filepath.Join(t.TempDir(), "execution.log")
+		if err := os.WriteFile(logFile, log, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		check := exec.Command("bash", "-c", `set -euo pipefail; source "$1"; sandbox_require_passed_tests "$2" "$3"`, "test", filepath.Join(repositoryRoot(t), "tests", "sandbox-test-result.sh"), logFile, parent)
+		check.Env = append(os.Environ(), "SANDBOX_TEST_RUN="+selector+test.checkChild)
+		if output, err := check.CombinedOutput(); (err == nil) != test.pass {
+			t.Fatalf("ran %q, checked %q, want pass=%t: %v\n%s\n%s", test.selectChild, test.checkChild, test.pass, err, output, log)
+		}
 	}
 }
 

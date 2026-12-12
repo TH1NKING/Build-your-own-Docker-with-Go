@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"math"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -74,7 +75,14 @@ func Main() {
 		os.Exit(1)
 	}
 
-	os.Exit(runParent())
+	status, err := runParent()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "runtime-lab:", err)
+		if status == 0 {
+			status = 1
+		}
+	}
+	os.Exit(status)
 }
 
 func validateOptions() error {
@@ -149,37 +157,54 @@ func allocateContainerDirectory(baseDir string) (string, string, error) {
 	return "", "", errors.New("could not allocate a unique Runtime Lab container directory")
 }
 
-func runParent() int {
+// Record each acquisition immediately. The shared bridge and cgroup parent
+// outlive a run; only a newly allocated, unstarted container can be rolled back.
+type runResources struct {
+	rollbackDir string
+	mergedDir   string
+	cgroupDir   string
+	vethHost    string
+}
+
+func runParent() (status int, err error) {
 	baseDir, err := os.Getwd()
-	must(err)
-	contID, conDir, err := allocateContainerDirectory(baseDir)
-	must(err)
+	if err != nil {
+		return 1, err
+	}
+	id, dir, err := allocateContainerDirectory(baseDir)
+	if err != nil {
+		return 1, err
+	}
+	// Acquire the lock before advertising a new ID and hold it through cleanup.
+	lock, err := os.Open(dir)
+	if err == nil {
+		defer lock.Close()
+		err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	}
+	if err != nil {
+		if useID == "" && !errors.Is(err, syscall.EWOULDBLOCK) {
+			err = errors.Join(err, os.Remove(dir))
+		}
+		return 1, fmt.Errorf("lock container %s: %w", id, err)
+	}
+	var resources runResources
 	if useID == "" {
-		fmt.Printf("=== Allocating New Container ID: %s ===\n", contID)
+		resources.rollbackDir = dir
+		fmt.Printf("=== Allocating New Container ID: %s ===\n", id)
 	} else {
-		fmt.Printf("=== Resuming Container ID: %s ===\n", contID)
+		fmt.Printf("=== Resuming Container ID: %s ===\n", id)
 	}
-	upperDir := filepath.Join(conDir, "upper")
-	workDir := filepath.Join(conDir, "work")
-	mergedDir := filepath.Join(conDir, "merged")
-	baseImage, err := filepath.Abs(defaultRootFS)
-	must(err)
-
-	must(os.MkdirAll(upperDir, 0o755))
-	must(os.MkdirAll(workDir, 0o755))
-	must(os.MkdirAll(mergedDir, 0o755))
-
-	if !isMounted(mergedDir) {
-		fmt.Println("Mounting OverlayFS...")
-		opts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", baseImage, upperDir, workDir)
-		must(syscall.Mount("overlay", mergedDir, "overlay", 0, opts))
+	defer func() {
+		if cleanupErr := resources.cleanup(); cleanupErr != nil {
+			err = errors.Join(err, fmt.Errorf("cleanup container %s: %w", id, cleanupErr))
+		}
+	}()
+	if err := resources.mountOverlay(dir, filepath.Join(baseDir, defaultRootFS)); err != nil {
+		return 1, err
 	}
-	defer cleanup(contID, mergedDir)
 
-	args := []string{"child-mode", containerIP, mergedDir, contID}
-	args = append(args, cmdArgs...)
-
-	cmd := exec.Command("/proc/self/exe", args...)
+	args := []string{"child-mode", containerIP, resources.mergedDir, id}
+	cmd := exec.Command("/proc/self/exe", append(args, cmdArgs...)...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -187,32 +212,76 @@ func runParent() int {
 		Cloneflags: syscall.CLONE_NEWUTS | syscall.CLONE_NEWPID | syscall.CLONE_NEWNS | syscall.CLONE_NEWNET | syscall.CLONE_NEWIPC,
 	}
 
-	must(cmd.Start())
+	if err := cmd.Start(); err != nil {
+		return 1, err
+	}
 	defer func() {
-		// Setup failure must not strand the child waiting for its interface.
+		// Reap a child still waiting for its interface before removing resources.
 		if cmd.ProcessState == nil {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
+			if killErr := cmd.Process.Kill(); killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
+				err = errors.Join(err, killErr)
+			}
+			var exitError *exec.ExitError
+			if waitErr := cmd.Wait(); waitErr != nil && !errors.As(waitErr, &exitError) {
+				err = errors.Join(err, waitErr)
+			}
 		}
 	}()
 	pid := cmd.Process.Pid
 	fmt.Printf("Container started with Host PID: %d\n", pid)
-
-	setupCgroups(contID, pid)
-	setupNetwork(contID, pid)
-
-	if err := cmd.Wait(); err != nil {
-		var exitError *exec.ExitError
-		if errors.As(err, &exitError) {
-			if status, ok := exitError.Sys().(syscall.WaitStatus); ok && status.Signaled() {
-				return 128 + int(status.Signal())
-			}
-			return exitError.ExitCode()
-		}
-		fmt.Fprintln(os.Stderr, "runtime-lab: wait for child:", err)
-		return 1
+	if err := resources.setupCgroups(id, pid); err != nil {
+		return 1, fmt.Errorf("configure cgroup: %w", err)
 	}
-	return 0
+	if err := resources.setupNetwork(id, pid); err != nil {
+		return 1, fmt.Errorf("configure network: %w", err)
+	}
+	// Preserve the upper layer even when the user command exits nonzero.
+	resources.rollbackDir = ""
+	return childStatus(cmd.Wait())
+}
+
+func childStatus(err error) (int, error) {
+	if err == nil {
+		return 0, nil
+	}
+	var exitError *exec.ExitError
+	if !errors.As(err, &exitError) {
+		return 1, fmt.Errorf("wait for child: %w", err)
+	}
+	if status, ok := exitError.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+		return 128 + int(status.Signal()), nil
+	}
+	return exitError.ExitCode(), nil
+}
+
+func (r *runResources) mountOverlay(dir, baseImage string) error {
+	upper := filepath.Join(dir, "upper")
+	work := filepath.Join(dir, "work")
+	merged := filepath.Join(dir, "merged")
+	for _, path := range []string{upper, work, merged} {
+		if err := os.Mkdir(path, 0o755); err != nil {
+			info, statErr := os.Lstat(path)
+			if !os.IsExist(err) || statErr != nil || !info.IsDir() {
+				return err
+			}
+		}
+	}
+	// util-linux returns 32 specifically for an existing non-mountpoint.
+	err := exec.Command("mountpoint", "-q", merged).Run()
+	if err == nil {
+		return fmt.Errorf("refusing already mounted container path %s", merged)
+	}
+	var exitError *exec.ExitError
+	if !errors.As(err, &exitError) || exitError.ExitCode() != 32 {
+		return fmt.Errorf("check mountpoint %s: %w", merged, err)
+	}
+	fmt.Println("Mounting OverlayFS...")
+	opts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", baseImage, upper, work)
+	if err := syscall.Mount("overlay", merged, "overlay", 0, opts); err != nil {
+		return fmt.Errorf("mount OverlayFS: %w", err)
+	}
+	r.mergedDir = merged
+	return nil
 }
 
 func runChild() {
@@ -255,50 +324,116 @@ func runChild() {
 	must(syscall.Exec(cmdPath, userCmd, env))
 }
 
-func setupCgroups(id string, pid int) {
+func (r *runResources) setupCgroups(id string, pid int) error {
 	cgDir := filepath.Join(baseCgroup, id)
-	must(os.MkdirAll(baseCgroup, 0o755))
-	must(os.WriteFile(filepath.Join(baseCgroup, "cgroup.subtree_control"), []byte("+cpu +memory"), 0o644))
-
-	must(os.MkdirAll(cgDir, 0o755))
+	if err := os.MkdirAll(baseCgroup, 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(baseCgroup, "cgroup.subtree_control"), []byte("+cpu +memory"), 0o644); err != nil {
+		return err
+	}
+	if err := os.Mkdir(cgDir, 0o755); err != nil {
+		return err
+	}
+	r.cgroupDir = cgDir
 
 	if memLimit != "" {
 		fmt.Printf("Limit Memory: %s\n", memLimit)
-		must(os.WriteFile(filepath.Join(cgDir, "memory.max"), []byte(memLimit), 0o644))
-		_ = os.WriteFile(filepath.Join(cgDir, "memory.swap.max"), []byte("0"), 0o644)
+		if err := os.WriteFile(filepath.Join(cgDir, "memory.max"), []byte(memLimit), 0o644); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(cgDir, "memory.swap.max"), []byte("0"), 0o644); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 	}
-
 	if cpuLimit > 0 {
 		fmt.Printf("Limit CPU: %d%%\n", cpuLimit)
-		quota := cpuLimit * 1000
-		limitStr := fmt.Sprintf("%d 100000", quota)
-		must(os.WriteFile(filepath.Join(cgDir, "cpu.max"), []byte(limitStr), 0o644))
+		limit := fmt.Sprintf("%d 100000", cpuLimit*1000)
+		if err := os.WriteFile(filepath.Join(cgDir, "cpu.max"), []byte(limit), 0o644); err != nil {
+			return err
+		}
 	}
-
-	must(os.WriteFile(filepath.Join(cgDir, "cgroup.procs"), []byte(strconv.Itoa(pid)), 0o644))
+	return os.WriteFile(filepath.Join(cgDir, "cgroup.procs"), []byte(strconv.Itoa(pid)), 0o644)
 }
 
-func setupNetwork(id string, pid int) {
-	vethHost := "vethh-" + id
-	vethCont := "vethc-" + id
-
-	_ = exec.Command("ip", "link", "add", bridgeName, "type", "bridge").Run()
-	_ = exec.Command("ip", "link", "set", bridgeName, "up").Run()
-	_ = exec.Command("ip", "addr", "add", hostIP, "dev", bridgeName).Run()
-	_ = exec.Command("ip", "link", "del", vethHost).Run()
-
-	must(exec.Command("ip", "link", "add", vethHost, "type", "veth", "peer", "name", vethCont).Run())
-	must(exec.Command("ip", "link", "set", vethHost, "master", bridgeName).Run())
-	must(exec.Command("ip", "link", "set", vethHost, "up").Run())
-	must(exec.Command("ip", "link", "set", vethCont, "netns", strconv.Itoa(pid)).Run())
+func runIP(args ...string) error {
+	output, err := exec.Command("ip", args...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("ip %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(output)))
+	}
+	return nil
 }
 
-func cleanup(id, mergedDir string) {
-	fmt.Println()
-	fmt.Println("Cleaning up...")
-	_ = exec.Command("ip", "link", "del", "vethh-"+id).Run()
-	_ = syscall.Unmount(mergedDir, syscall.MNT_DETACH)
-	_ = os.Remove(filepath.Join(baseCgroup, id))
+func (r *runResources) setupNetwork(id string, pid int) error {
+	host, peer := "vethh-"+id, "vethc-"+id
+	if err := runIP("link", "show", "dev", bridgeName); err != nil {
+		if err := runIP("link", "add", bridgeName, "type", "bridge"); err != nil {
+			return err
+		}
+	}
+	if err := runIP("link", "set", bridgeName, "up"); err != nil {
+		return err
+	}
+	if err := runIP("addr", "replace", hostIP, "dev", bridgeName); err != nil {
+		return err
+	}
+	// A name collision is not permission to delete an existing interface.
+	if err := runIP("link", "add", host, "type", "veth", "peer", "name", peer); err != nil {
+		return err
+	}
+	r.vethHost = host
+	if err := runIP("link", "set", host, "master", bridgeName); err != nil {
+		return err
+	}
+	if err := runIP("link", "set", host, "up"); err != nil {
+		return err
+	}
+	return runIP("link", "set", peer, "netns", strconv.Itoa(pid))
+}
+
+func deleteVeth(name string) error {
+	err := runIP("link", "del", name)
+	if err == nil {
+		return nil
+	}
+	// Namespace teardown normally removes both ends. Confirm absence in
+	// the current network namespace instead of swallowing arbitrary errors.
+	links, listErr := net.Interfaces()
+	if listErr != nil {
+		return errors.Join(err, listErr)
+	}
+	for _, link := range links {
+		if link.Name == name {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *runResources) cleanup() error {
+	var result error
+	if r.vethHost != "" {
+		result = errors.Join(result, deleteVeth(r.vethHost))
+	}
+	if r.cgroupDir != "" {
+		if err := os.Remove(r.cgroupDir); err != nil && !os.IsNotExist(err) {
+			result = errors.Join(result, err)
+		}
+	}
+	if r.mergedDir != "" {
+		if err := syscall.Unmount(r.mergedDir, 0); err != nil {
+			// Never walk a container directory while its overlay is mounted.
+			return errors.Join(result, fmt.Errorf("unmount %s: %w", r.mergedDir, err))
+		}
+	}
+	if r.rollbackDir != "" {
+		// Never recurse into merged, even if a foreign mount appeared there.
+		if err := os.Remove(filepath.Join(r.rollbackDir, "merged")); err != nil && !os.IsNotExist(err) {
+			return errors.Join(result, err)
+		}
+		result = errors.Join(result, os.RemoveAll(r.rollbackDir))
+	}
+	return result
 }
 
 func waitForInterface() {
@@ -329,11 +464,6 @@ func mountSys(target string) {
 func mountTmpfs(target, name string) {
 	must(os.MkdirAll(target, 0o755))
 	must(syscall.Mount(name, target, "tmpfs", 0, ""))
-}
-
-func isMounted(dir string) bool {
-	cmd := exec.Command("mountpoint", "-q", dir)
-	return cmd.Run() == nil
 }
 
 func must(err error) {

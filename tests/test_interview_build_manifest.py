@@ -1,6 +1,9 @@
-"""Regression checks for stale and altered demo artifacts (no Linux required)."""
+"""Offline regression checks for stale, altered and overridden demo artifacts."""
 import importlib.util
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -10,6 +13,30 @@ spec.loader.exec_module(manifest)
 
 
 class ManifestTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux demo runner")
+    def test_prepared_runtime_rejects_ambient_cli_before_privilege(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            build = Path(temporary) / "build"
+            build.mkdir()
+            for name in manifest.PRODUCTS:
+                (build / name).write_bytes(b"prepared")
+            (build / "runtime-lab").chmod(0o755)
+            other = Path(temporary) / "runtime-lab"
+            other.write_bytes(b"stale")
+            other.chmod(0o755)
+            for operation in ("write", "check"):
+                subprocess.run([sys.executable, manifest.__file__, operation, build],
+                               check=True, capture_output=True)
+            runner = Path(__file__).with_name("run-runtime-lab-demo-linux.sh")
+            result = subprocess.run(
+                ["bash", runner], text=True, capture_output=True,
+                env=dict(os.environ, SANDBOX_TEST_BIN_DIR=str(build), RUNTIME_LAB_CLI=str(other),
+                         PROFILE_BUNDLE_SOURCE_CACHE=str(build / "absent")),
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("RUNTIME_LAB_CLI conflicts", result.stderr)
+            self.assertNotIn("RUNTIME_LAB_DEMO_PASS", result.stdout)
+
     def test_source_and_product_changes_invalidate_prepared_snapshot(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

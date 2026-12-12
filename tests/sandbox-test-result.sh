@@ -19,11 +19,29 @@ sandbox_run_logged() {
   fi
 }
 
+# -test.list can only enumerate parents. For a slash selector, require a
+# passing path through every requested level, even if the parent passed.
+sandbox_has_passing_subtest() {
+  local log_file="$1" parent="$2" selector="$3" prefix result name rest level
+  local -a filters parts
+  IFS=/ read -r -a filters <<< "$selector"
+  while read -r prefix result name rest; do
+    [[ "$prefix" == --- && "$result" == PASS: && "$name" == "$parent/"* ]] || continue
+    IFS=/ read -r -a parts <<< "$name"
+    (( ${#parts[@]} >= ${#filters[@]} )) || continue
+    for ((level=1; level<${#filters[@]}; level++)); do
+      [[ "${parts[level]}" =~ ${filters[level]} ]] || break
+    done
+    if (( level == ${#filters[@]} )); then return 0; fi
+  done < "$log_file"
+  return 1
+}
+
 sandbox_require_passed_tests() {
   local log_file="$1" required_test missing=0
   shift
-  if grep -Eq '^[[:space:]]*--- (SKIP|FAIL):' "$log_file"; then
-    printf 'Sandbox validation rejects skipped or failed tests; log: %s\n' "$log_file" >&2
+  if grep -Eq '^[[:space:]]*--- (SKIP|FAIL):|^FAIL$|^testing: warning: no tests to run$' "$log_file"; then
+    printf 'Sandbox validation rejects empty, skipped or failed tests; log: %s\n' "$log_file" >&2
     return 1
   fi
   if ! grep -Eq '^--- PASS: Test[^[:space:]]+ \(' "$log_file" ||
@@ -35,6 +53,10 @@ sandbox_require_passed_tests() {
     # Use a fixed string so test names cannot accidentally become regexes.
     if ! grep -F -- "--- PASS: $required_test (" "$log_file" | grep -q '^--- PASS:'; then
       printf 'Missing required passing contract: %s\n' "$required_test" >&2
+      missing=1
+    elif [[ "${SANDBOX_TEST_RUN:-}" == */* ]] &&
+         ! sandbox_has_passing_subtest "$log_file" "$required_test" "$SANDBOX_TEST_RUN"; then
+      printf 'Missing passing subtest for %s matching %s\n' "$required_test" "$SANDBOX_TEST_RUN" >&2
       missing=1
     fi
   done

@@ -82,13 +82,13 @@ Worker 与 Control Plane 的传输测试使用真实 HTTPS 和私有 CA。上述
 sudo -v && make demo-verify
 ```
 
-必须以普通用户运行：常规协议测试需要验证非 root 边界，内核 runner 自行通过 `sudo -n` 提权。这个入口依次执行 `make check`、数据库迁移和 Worker API 验收、完整 T15、完整 Worker Linux 验收；其中任一步失败都没有 `INTERVIEW_VERIFY_PASS`。测试工具会临时创建数据、namespace 和 cgroup，并按各自合同清理。能力预检成功不能替代此步骤。
+必须以普通用户运行：常规协议测试需要验证非 root 边界，内核 runner 自行通过 `sudo -n` 提权。这个入口依次执行 `make check`、数据库迁移和 Worker API 验收、Runtime Lab、完整 T15、完整 Worker Linux 验收；其中任一步失败都没有 `INTERVIEW_VERIFY_PASS`。测试工具会临时创建数据、namespace 和 cgroup，并按各自合同清理。能力预检成功不能替代此步骤。
 
 `demo-verify` 会重新进行 Go 静态检查、编译和测试。它禁止自动下载模块与工具链，须保留 `demo-prepare` 使用的同一用户的 Go 模块缓存和本地工具链；缓存缺失会直接失败。现场 `make demo` 使用准备好的产物。
 
 ## 现场按顺序讲解
 
-运行时原理可先单独展示：`sudo -v && make demo SCENARIO=runtime`。它使用已校验的 Alpine 缓存，在外层隔离 mount/PID/network namespace 和独立 cgroup 子树内运行，不占用宿主已有 bridge 或 `/sys/fs/cgroup/mydocker`。观察容器 PID 1、到 bridge 的 ping、只写 OverlayFS upper、退出 7 传回调用者、新建 ID 不同、按 ID 恢复旧文件。保留 `.cache/profile-sources` 或原 `PROFILE_BUNDLE_SOURCE_CACHE`，这个场景需要锁定归档。
+运行时原理可先单独展示：`sudo -v && make demo SCENARIO=runtime`。它使用已校验的 Alpine 缓存，在外层隔离 mount/PID/network namespace 和独立 cgroup 子树内运行，不占用宿主已有 bridge 或 `/sys/fs/cgroup/mydocker`。观察容器 PID 1、到 bridge 的 ping、只写 OverlayFS upper、退出 7 传回调用者、新建 ID 不同、按 ID 恢复旧文件。演示还会检查挂载失败时新目录的回滚、恢复时已有挂载和同名 cgroup / veth 的保留，以及每次运行后的资源清理。保留 `.cache/profile-sources` 或原 `PROFILE_BUNDLE_SOURCE_CACHE`，这个场景需要锁定归档。
 
 先准备一个与预演相同的终端，确认 PostgreSQL 已就绪并设置好 `AGENT_TEST_DATABASE_URL`。展示单个场景比直接滚动全部测试更容易解释：
 
@@ -116,7 +116,7 @@ sudo -v && make demo SCENARIO=recovery
 sudo -v && make demo SCENARIO=expiry
 ```
 
-恢复场景注入执行中断连、结果待上报、无响应 HTTPS 和 ACK 丢失，检查执行身份与不可变结果。结果待上报场景在首个 `/complete` 请求处注入故障，确保 Supervisor 已保留执行结果；查看 `result_pending=true` 以及恢复前后相同的 Sandbox 标识。故障注入中的传输错误、超时日志可能是预期现象；判据是断言和最终成功标记。解释「重试结果报告」为什么不会变成「重新运行结果不明的 Python」。
+恢复场景注入执行中断连、结果待上报、无响应 HTTPS 和 ACK 丢失，检查执行身份与不可变结果。结果待上报场景在首个 `/complete` 请求处注入故障，确保 Supervisor 已保留执行结果；查看 `result_pending=true` 以及恢复前后相同的 Sandbox 标识。故障注入中的传输错误、超时日志可能是预期现象；判据是断言和最终成功标记。在 `expiry` 中检查恢复窗口内原 Sandbox 仍存活且占用容量，窗口到期后再确认清理和容量释放。解释「重试结果报告」为什么不会变成「重新运行结果不明的 Python」。
 
 面试官追问隔离或预算时再运行：
 
@@ -135,10 +135,11 @@ sudo -v && make demo SCENARIO=resources
 | --- | --- |
 | `sudo: a password is required` | 在当前终端重新 `sudo -v`，直接重跑；准备与演示已分开，不必重新编译 |
 | Source / prepared artifact changed | 用当前 checkout 重跑 `make demo-prepare`，不要手改 manifest |
+| RUNTIME_LAB_CLI conflicts | 运行 `unset RUNTIME_LAB_CLI`，再使用演示清单中校验过的程序。单独调用 Runtime Lab 脚本且未指定预编译目录时可使用自选程序 |
 | 缺少归档 / SHA-256 不匹配 | 联网运行 `python3 tests/prepare-profile-sources.py`，成功后重新准备；只设置缓存目录不会下载 |
 | cgroup controller 未委派 / namespace 不可用 | 修复专用 VM 的内核、权限或父 cgroup 配置；不要降级到跳过用例 |
 | 数据库连接失败 | 检查 PostgreSQL 就绪和端口，确认当前终端变量及测试账号；不要打印密码排查 |
-| 无匹配测试 / 必需用例缺失 / SKIP | 从当前代码重新准备；runner 拒绝把旧二进制、零测试或跳过算通过 |
+| 无匹配测试 / 必需用例缺失 / SKIP | 从当前代码重新准备；runner 拒绝把旧二进制、零测试或跳过算通过。按 `父测试/子测试` 筛选时，日志必须包含匹配的子测试通过记录 |
 | 清理失败 | 保留日志和占用现场，依据明确的 Sandbox/cgroup 身份排查；不要盲目递归清理宿主路径或手工归还容量 |
 
 现场网络不可用时，已经准备好的二进制、Bundle、本地 PostgreSQL 和缓存仍可用于演示。VM 本身若发生故障，可以展示提前保存的日志并明确标为预演记录，不能当成当场执行。

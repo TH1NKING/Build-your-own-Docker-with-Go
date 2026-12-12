@@ -78,5 +78,5 @@ sandbox_run_logged "$log_directory/execution.log" "${privilege[@]}" unshare --mo
     uname -sr
     /tmp/t05-bin/t05-tests -test.v -test.run="${3:-^TestSandbox(Execution|Lifecycle)}" -test.timeout=300s
   ' sandbox-init "$sandbox_bin_dir" "${SANDBOX_TEST_CGROUP_PARENT:-}" "$selector" < "$repository_root/tests/sandbox-cgroup-fixture.sh"
-sandbox_require_passed_tests "$log_directory/execution.log" "${selected_tests[@]}"
+SANDBOX_TEST_RUN="$selector" sandbox_require_passed_tests "$log_directory/execution.log" "${selected_tests[@]}"
 printf 'Sandbox tests PASS (%s contracts; no skipped tests)\n' "${#selected_tests[@]}" | tee "$log_directory/result.log"
