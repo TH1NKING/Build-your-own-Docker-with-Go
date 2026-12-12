@@ -15,7 +15,7 @@ import (
 
 // Interrupt the real stream once, immediately after the durable waiting
 // event. The Worker is still offline when EventSource resumes with that ID.
-func disconnectWaiting(t *testing.T, origin string) (string, <-chan string) {
+func disconnectWaiting(t *testing.T, origin string, beforeMessages <-chan func()) (string, <-chan string) {
 	t.Helper()
 	target, err := url.Parse(origin)
 	if err != nil {
@@ -37,6 +37,13 @@ func disconnectWaiting(t *testing.T, origin string) (string, <-chan string) {
 		return nil
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/messages") {
+			select {
+			case hold := <-beforeMessages:
+				hold()
+			default:
+			}
+		}
 		if !strings.HasSuffix(r.URL.Path, "/events") || cut.Swap(true) {
 			proxy.ServeHTTP(w, r)
 			return

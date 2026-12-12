@@ -4,6 +4,7 @@ package workspace_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -21,9 +22,13 @@ import (
 // Manual and browser acceptance share the same Linux process fixture.
 // Delays leave enough time to inspect a live stream and refresh mid-Run.
 func TestAgentConsoleDemo(t *testing.T) {
+	port := os.Getenv("AGENT_TEST_DRIVER_PORT")
 	lab := newAgentLab(t, func(r modelsim.Request) modelsim.Reply {
 		last := r.Messages[len(r.Messages)-1]
 		if last.Role == "user" {
+			if port != "" && last.Content == "two tabs" {
+				return modelsim.Reply{Content: "preview until cancellation", Delay: 30 * time.Second}
+			}
 			var values []int
 			if json.Unmarshal([]byte(last.Content), &values) != nil || values == nil {
 				return modelsim.Reply{Content: "本地演示接受 JSON 整数数组，例如 [9, -2, 15]。"}
@@ -38,7 +43,7 @@ func TestAgentConsoleDemo(t *testing.T) {
 	})
 	origin := strings.TrimSuffix(lab.api, "/operator/v1")
 	fmt.Printf("AGENT_CONSOLE_URL=%s/\n", origin)
-	if port := os.Getenv("AGENT_TEST_DRIVER_PORT"); port != "" {
+	if port != "" {
 		browserAcceptance(t, origin, port, lab.startWorker)
 		lab.cleaned(t)
 		fmt.Println("AGENT_BROWSER_PASS")
@@ -68,7 +73,8 @@ func TestAgentConsoleDemo(t *testing.T) {
 // Use the browser's element and navigation commands for all operator actions.
 func browserAcceptance(t *testing.T, origin, port string, startWorker func()) {
 	t.Helper()
-	origin, resumed := disconnectWaiting(t, origin)
+	beforeMessages := make(chan func(), 1)
+	origin, resumed := disconnectWaiting(t, origin, beforeMessages)
 	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
 		t.Fatal(err)
 	}
@@ -171,4 +177,51 @@ func browserAcceptance(t *testing.T, origin, port string, startWorker func()) {
 	wait("document.querySelector('#status').innerText === '已取消'")
 	command("POST", "/refresh", struct{}{})
 	wait("document.querySelector('#status').innerText === '已取消' && document.querySelectorAll('.assistant').length === 2")
+
+	// Tab A has received /runs. Pause its /messages until tab B has submitted
+	// a Run in the same Conversation. Both tabs must see a cancellable Run.
+	click("#new")
+	wait("!!document.querySelector('.welcome') && location.hash.length > 1")
+	var url, first string
+	var second struct{ Handle string }
+	if json.Unmarshal(command("GET", "/url", nil), &url) != nil ||
+		json.Unmarshal(command("GET", "/window", nil), &first) != nil ||
+		json.Unmarshal(command("POST", "/window/new", map[string]string{"type": "tab"}), &second) != nil || second.Handle == "" {
+		t.Fatal("could not create a second tab")
+	}
+	switchTab := func(handle string) { command("POST", "/window", map[string]string{"handle": handle}) }
+	switchTab(second.Handle)
+	command("POST", "/url", map[string]string{"url": url})
+	wait("!!document.querySelector('.welcome')")
+	switchTab(first)
+	reading := make(chan struct{})
+	hold, release := context.WithCancel(t.Context())
+	defer release()
+	beforeMessages <- func() { close(reading); <-hold.Done() }
+	command("POST", "/refresh", struct{}{})
+	select {
+	case <-reading:
+	case <-time.After(10 * time.Second):
+		t.Fatal("refresh did not request Messages")
+	}
+	switchTab(second.Handle)
+	submit("two tabs")
+	wait("document.querySelector('.preview')?.textContent.includes('preview') === true")
+	storedPreview := inspect("Object.values(sessionStorage).some(value => value.includes('preview'))")
+	switchTab(first)
+	release()
+	wait("document.querySelector('.user .content')?.textContent === 'two tabs'")
+	wait("!!document.querySelector('details[open]') && !document.querySelector('#cancel').hidden && document.querySelector('#status').innerText === '模型生成中'")
+	t.Log("Chrome: restored the active Run submitted between the two history reads")
+	click("#cancel")
+	wait("document.querySelector('#status').innerText === '已取消'")
+	switchTab(second.Handle)
+	wait("document.querySelector('#status').innerText === '已取消'")
+	command("POST", "/refresh", struct{}{})
+	wait("document.querySelector('#status').innerText === '已取消'")
+	click("summary")
+	wait("document.querySelector('details ol').innerText.includes('已取消')")
+	if storedPreview != "false" || inspect("document.body.innerText.includes('preview')") != "false" {
+		t.Fatal("replayed a discarded preview after cancellation")
+	}
 }
