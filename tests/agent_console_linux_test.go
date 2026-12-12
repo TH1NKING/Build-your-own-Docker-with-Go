@@ -106,7 +106,7 @@ func browserAcceptance(t *testing.T, origin, port string) {
 		t.Fatal("Chrome did not start")
 	}
 	base += "/session/" + session.ID
-	defer command("DELETE", "", nil)
+	defer command("DELETE", "", struct{}{})
 	inspect := func(expression string) string {
 		return string(command("POST", "/execute/sync", map[string]any{"script": "return " + expression, "args": []any{}}))
 	}
@@ -154,7 +154,7 @@ func browserAcceptance(t *testing.T, origin, port string) {
 		t.Logf("Chrome: %s -> %d after refresh", raw, expected)
 	}
 	submit("[11,22]")
-	wait("!document.querySelector('#cancel').hidden")
+	wait("document.querySelector('details:last-of-type ol')?.innerText.includes('收到执行结果') === true")
 	click("#cancel")
 	wait("document.querySelector('#status').innerText === '已取消'")
 	command("POST", "/refresh", struct{}{})

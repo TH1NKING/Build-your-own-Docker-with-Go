@@ -90,7 +90,7 @@ if [[ "$suite" == agent-browser ]]; then
   env -u AGENT_TEST_DATABASE_URL -u AGENT_MODEL_CREDENTIAL chromedriver --port="$driver_port" > "$log_dir/chromedriver.log" 2>&1 &
   driver_pid=$!
   trap 'status=$?; if ((status)); then cat "$log_dir/chromedriver.log"; fi; kill "$driver_pid" 2>/dev/null || true; wait "$driver_pid" || true' EXIT
-  curl --noproxy '*' --retry 8 --retry-connrefused --retry-delay 1 --max-time 3 -fsS "http://127.0.0.1:$driver_port/status"
+  curl --noproxy '*' --retry 8 --retry-connrefused --retry-delay 1 --max-time 3 -fsS "http://127.0.0.1:$driver_port/status" >/dev/null
   kill -0 "$driver_pid"
 fi
 {
