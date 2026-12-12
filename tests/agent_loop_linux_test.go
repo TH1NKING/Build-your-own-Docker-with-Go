@@ -103,9 +103,6 @@ func TestWorkerExecutionAgentBudget(t *testing.T) {
 	lab.startWorker()
 	run := submitMessage(t, createConversation(t, lab.api), "three timed executions")
 	end := waitForState(t, lab.api, run.ID, "failed")
-	if end.Reason != "execution_time_limit" || end.ToolCalls != 3 || end.Attempts != 3 || end.ExecutionNS != budget.Nanoseconds() {
-		t.Fatalf("cumulative Execution budget: %+v", end)
-	}
 	var elapsed []time.Duration
 	events := readEvents(t, lab.api, run.ID, 0, "")
 	for _, e := range events {
@@ -115,16 +112,24 @@ func TestWorkerExecutionAgentBudget(t *testing.T) {
 		var result struct {
 			Reason string `json:"terminal_reason"`
 			Usage  struct {
-				WallNS int64 `json:"wall_ns"`
+				WallNS        int64  `json:"wall_ns"`
+				CPUUsec       uint64 `json:"cpu_usec"`
+				ThrottledUsec uint64 `json:"cpu_throttled_usec"`
 			} `json:"resource_usage"`
 		}
 		if err := json.Unmarshal([]byte(e.Text), &result); err != nil {
 			t.Fatal(err)
 		}
 		elapsed = append(elapsed, time.Duration(result.Usage.WallNS))
+		t.Logf("step %d: %s, wall=%v CPU=%v throttled=%v", len(elapsed), result.Reason,
+			time.Duration(result.Usage.WallNS), time.Duration(result.Usage.CPUUsec)*time.Microsecond,
+			time.Duration(result.Usage.ThrottledUsec)*time.Microsecond)
 		if len(elapsed) == 3 && result.Reason != "timed_out" {
 			t.Fatalf("remaining time was not enforced: %s", result.Reason)
 		}
+	}
+	if end.Reason != "execution_time_limit" || end.ToolCalls != 3 || end.Attempts != 3 || end.ExecutionNS != budget.Nanoseconds() {
+		t.Fatalf("cumulative Execution budget: %+v", end)
 	}
 	if len(elapsed) != 3 || elapsed[0] < 120*time.Millisecond || elapsed[1] < 120*time.Millisecond || elapsed[0]+elapsed[1]+elapsed[2] != budget || events[len(events)-1].Reason != end.Reason {
 		t.Fatalf("missing charge or terminal reason: %v", elapsed)
