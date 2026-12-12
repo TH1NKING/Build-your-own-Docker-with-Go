@@ -37,6 +37,8 @@ function status(state) {
   $("#status").textContent = labels[state] || "就绪";
   $("#status").toggleAttribute("data-busy", Boolean(active));
   input.disabled = $("#send").disabled = Boolean(active);
+  $("#send").hidden = Boolean(active);
+  $("#cancel").hidden = !active;
 }
 function clock(at) { return new Date(at).toLocaleTimeString("zh-CN", {hour12: false}); }
 function bottom() { thread.scrollTop = thread.scrollHeight; }
@@ -158,6 +160,16 @@ async function refresh(expand) {
   }
 }
 
+$("#cancel").onclick = async () => {
+  if (!active) return;
+  const id = active.id;
+  $("#cancel").disabled = true;
+  try {
+    await api("/runs/" + id + "/cancel", {});
+    if (active?.id === id) await refresh(id);
+  } catch (error) { notice(error); }
+  finally { $("#cancel").disabled = false; }
+};
 $("#new").onclick = async () => {
   try {
     const c = await api("/conversations", {});

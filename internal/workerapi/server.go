@@ -258,6 +258,8 @@ func writeError(w http.ResponseWriter, err error) {
 		status = http.StatusUnauthorized
 	case errors.Is(err, executionqueue.ErrInvalid):
 		status = http.StatusBadRequest
+	case errors.Is(err, executionqueue.ErrCancelled):
+		status = http.StatusGone
 	case errors.Is(err, executionqueue.ErrLease), errors.Is(err, executionqueue.ErrConflict):
 		status = http.StatusConflict
 	case errors.Is(err, executionqueue.ErrNotFound):

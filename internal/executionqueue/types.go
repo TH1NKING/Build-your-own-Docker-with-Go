@@ -10,10 +10,11 @@ import (
 )
 
 var (
-	ErrInvalid  = errors.New("invalid Execution request")
-	ErrConflict = errors.New("Execution conflicts with durable state")
-	ErrNotFound = errors.New("Execution not found")
-	ErrLease    = errors.New("Execution Lease is not current")
+	ErrInvalid   = errors.New("invalid Execution request")
+	ErrConflict  = errors.New("Execution conflicts with durable state")
+	ErrNotFound  = errors.New("Execution not found")
+	ErrLease     = errors.New("Execution Lease is not current")
+	ErrCancelled = errors.New("Agent Run was cancelled")
 )
 
 type Execution struct {

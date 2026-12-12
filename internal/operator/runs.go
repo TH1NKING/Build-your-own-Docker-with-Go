@@ -99,6 +99,27 @@ func (s *Server) run(w http.ResponseWriter, req *http.Request) {
 	result(w, 200, r, err)
 }
 
+// Terminal transitions contend for the same Run lock. Even after restart,
+// another cancel returns the committed outcome without emitting a new event.
+func (s *Server) cancel(w http.ResponseWriter, req *http.Request) {
+	ctx, id := req.Context(), req.PathValue("id")
+	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		r, err := readRun(tx.QueryRow(ctx, `SELECT `+runColumns+` FROM control_plane.agent_runs WHERE id=$1 FOR UPDATE`, id))
+		if err != nil || r.FinishedAt != nil {
+			return err
+		}
+		return r.finish(ctx, tx, "cancelled", "operator_cancelled")
+	})
+	if err != nil {
+		result(w, 200, nil, err)
+		return
+	}
+	if stop, ok := s.requests.Load(id); ok {
+		stop.(context.CancelFunc)()
+	}
+	s.run(w, req)
+}
+
 func (s *Server) runs(w http.ResponseWriter, req *http.Request) {
 	rows, err := s.db.Query(req.Context(), `SELECT `+runColumns+` FROM control_plane.agent_runs WHERE conversation_id=$1 ORDER BY input_id`, req.PathValue("id"))
 	if err != nil {

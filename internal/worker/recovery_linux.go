@@ -87,7 +87,7 @@ func validAuthority(authority workerapi.Authority, lease workerapi.Lease) bool {
 }
 
 func (node *Node) heartbeatLoop(ctx context.Context, monitor *leaseMonitor, lease workerapi.Lease, sandboxID string, authority workerapi.Authority) error {
-	delay := heartbeatDelay(authority)
+	delay := heartbeatDelay(authority, lease.RunScoped)
 	for {
 		if err := monitor.waitHeartbeat(ctx, delay); err != nil {
 			if errors.Is(context.Cause(monitor.ctx), ErrWorkerLost) {
@@ -137,7 +137,7 @@ func (node *Node) heartbeatLoop(ctx context.Context, monitor *leaseMonitor, leas
 		}
 		monitor.watchdog.Reset(time.Until(started.Add(next.RecoveryUntil.Sub(next.ServerTime))))
 		monitor.disconnected.Store(false)
-		delay = heartbeatDelay(next)
+		delay = heartbeatDelay(next, lease.RunScoped)
 	}
 }
 
@@ -199,8 +199,17 @@ func (node *Node) waitForAuthority(ctx context.Context, lease workerapi.Lease) e
 	}
 }
 
-func heartbeatDelay(authority workerapi.Authority) time.Duration {
-	return max(time.Millisecond, min(10*time.Second, authority.Lease.ExpiresAt.Sub(authority.ServerTime)/3))
+func heartbeatDelay(authority workerapi.Authority, runScoped bool) time.Duration {
+	limit := 10 * time.Second
+	if runScoped {
+		limit = 250 * time.Millisecond
+	} // bound Operator cancellation latency
+	return max(time.Millisecond, min(limit, authority.Lease.ExpiresAt.Sub(authority.ServerTime)/3))
+}
+
+func cancelled(err error) bool {
+	var status *workerapi.HTTPError
+	return errors.As(err, &status) && status.StatusCode == http.StatusGone
 }
 
 func isLeaseConflict(err error) bool {

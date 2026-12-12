@@ -73,6 +73,9 @@ func (s *Store) transition(ctx context.Context, token, id string, generation int
 	if !worker.ExpiresAt.After(now) {
 		return workercredential.ErrUnauthenticated
 	}
+	if state == "cancelled" {
+		return ErrCancelled
+	}
 	if result == nil {
 		if state != "leased" || stored != nil || released || !expires.After(now) {
 			return ErrLease

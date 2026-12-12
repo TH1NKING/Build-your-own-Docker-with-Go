@@ -39,6 +39,7 @@ worker_demo_required_tests() {
       # focused demo cases. The runner also retains its broad test selector.
       printf '%s\n' TestWorkerExecutionAgentRun TestWorkerExecutionAgentLoop TestWorkerExecutionAgentCorrectsFailureAndStopsAtLimit TestWorkerExecutionAgentBudget
       printf '%s\n' TestWorkerExecutionAgentWaitSurvivesRestart TestWorkerExecutionAgentCapacity TestWorkerExecutionAgentColdSandbox
+      printf '%s\n' TestWorkerExecutionAgentCancel TestWorkerExecutionAgentRecover
       printf '%s\n' \
         TestWorkerExecutionRunsPythonAndReportsItsBoundedResult \
         TestWorkerExecutionRetriesLostAcknowledgementWithoutRunningPythonAgain \

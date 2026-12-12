@@ -121,9 +121,11 @@ func (s *Store) renew(ctx context.Context, token, id string, generation int64, s
 	}
 	// Completion may have committed while its HTTPS acknowledgement was lost.
 	// Monitoring may observe it, but must not renew or overwrite that outcome.
-	err = tx.QueryRow(ctx, `SELECT id,agent_run_id,generation,lease_expires_at,recovery_until,clock_timestamp() FROM control_plane.executions WHERE id=$1 AND worker_id=$2 AND generation=$3 AND sandbox_id=$4 AND state='completed' AND $5::timestamptz>clock_timestamp()`, id, worker.ID, generation, sandboxID, worker.ExpiresAt).Scan(&authority.Lease.ExecutionID, &authority.Lease.AgentRunID, &authority.Lease.Generation, &authority.Lease.ExpiresAt, &authority.RecoveryUntil, &authority.ServerTime)
+	err = tx.QueryRow(ctx, `SELECT id,agent_run_id,generation,lease_expires_at,recovery_until,clock_timestamp(),state FROM control_plane.executions WHERE id=$1 AND worker_id=$2 AND generation=$3 AND sandbox_id=$4 AND state IN ('completed','cancelled') AND $5::timestamptz>clock_timestamp()`, id, worker.ID, generation, sandboxID, worker.ExpiresAt).Scan(&authority.Lease.ExecutionID, &authority.Lease.AgentRunID, &authority.Lease.Generation, &authority.Lease.ExpiresAt, &authority.RecoveryUntil, &authority.ServerTime, &authority.State)
 	if err == nil {
-		authority.State = "completed"
+		if authority.State == "cancelled" {
+			return Authority{}, ErrCancelled
+		}
 		return authority, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {

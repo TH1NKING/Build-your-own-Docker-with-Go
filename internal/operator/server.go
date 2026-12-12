@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/model"
@@ -17,6 +18,7 @@ import (
 )
 
 type Server struct {
+	requests sync.Map // Run ID to in-flight model context.CancelFunc
 	budget   time.Duration
 	provider *model.Client
 	db       *pgxpool.Pool
@@ -51,6 +53,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /operator/v1/conversations/{id}/runs", s.runs)
 	mux.HandleFunc("GET /operator/v1/runs/{id}", s.run)
 	mux.HandleFunc("GET /operator/v1/runs/{id}/events", s.events)
+	mux.HandleFunc("POST /operator/v1/runs/{id}/cancel", s.cancel)
 	// A loopback listener alone does not protect against DNS rebinding.
 	return http.NewCrossOriginProtection().Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host, _, err := net.SplitHostPort(r.Host)

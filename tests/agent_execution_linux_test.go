@@ -43,6 +43,8 @@ func unprivilegedWorkerFixture(t *testing.T) (sandboxSupervisorFixture, string) 
 }
 
 type agentLab struct {
+	process      *os.Process
+	local        *sandboxsupervisor.Client
 	api          string
 	worker       *workerapi.Client
 	startWorker  func()
@@ -92,6 +94,7 @@ func newAgentLab(t *testing.T, choose func(modelsim.Request) modelsim.Reply, opt
 		t.Fatal(err)
 	}
 	lab := &agentLab{api: api, worker: client, stopPlane: stop}
+	lab.local = sandboxsupervisor.NewClient(fixture.socketPath)
 	lab.restartPlane = func() {
 		_, _, lab.stopPlane = start(strings.TrimPrefix(origin, "https://"), strings.TrimSuffix(strings.TrimPrefix(api, "http://"), "/operator/v1"))
 	}
@@ -104,7 +107,9 @@ func newAgentLab(t *testing.T, choose func(modelsim.Request) modelsim.Reply, opt
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
+		lab.process = cmd.Process
 		t.Cleanup(func() {
+			_ = cmd.Process.Signal(syscall.SIGCONT)
 			_ = cmd.Process.Signal(os.Interrupt)
 			timer := time.AfterFunc(10*time.Second, func() { _ = cmd.Process.Kill() })
 			defer timer.Stop()
