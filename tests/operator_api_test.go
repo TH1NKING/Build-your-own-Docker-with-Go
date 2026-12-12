@@ -81,6 +81,16 @@ func TestOperatorConversationsSurviveRestart(t *testing.T) {
 	provider := httptest.NewServer(modelsim.Handler(func(req modelsim.Request) modelsim.Reply { return modelsim.Reply{Content: "received"} }))
 	defer provider.Close()
 	api, stop := startOperator(t, binary, db, provider.URL)
+	for _, asset := range []string{"/", "/console.css", "/console.js"} {
+		resp, err := http.Get(strings.TrimSuffix(api, "/operator/v1") + asset)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 200 || resp.Header.Get("Content-Security-Policy") == "" {
+			t.Errorf("console asset %s: HTTP %d", asset, resp.StatusCode)
+		}
+	}
 	for _, external := range []string{"Origin", "Host"} {
 		req, err := http.NewRequestWithContext(t.Context(), "POST", api+"/conversations", strings.NewReader("{}"))
 		if err != nil {

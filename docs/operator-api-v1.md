@@ -7,6 +7,10 @@ Set `AGENT_MODEL_BASE_URL` (including `/v1`), `AGENT_MODEL_NAME` and
 Only a loopback provider can omit its credential. Omit the listener flag to run just the Worker API. The plain HTTP listener is loopback-only.
 Use a protected tunnel for remote use. Keep this listener off the public reverse proxy.
 There is one trusted Platform Operator and no accounts or access tokens on this listener.
+Open `http://127.0.0.1:8080/` for the embedded Console. A Conversation link
+keeps its ID in the URL fragment. On refresh, the Console reloads the Run and
+Message history and resumes the active timeline from its session cursor.
+Select an earlier Run's execution record to replay its events.
 
 All paths below use `http://127.0.0.1:8080/operator/v1`. Send JSON with
 `Content-Type: application/json`. Unknown fields and invalid bodies return 400.

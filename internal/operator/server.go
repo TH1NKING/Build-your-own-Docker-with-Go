@@ -41,6 +41,7 @@ func New(db *pgxpool.Pool, provider *model.Client) *Server {
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	serveConsole(mux)
 	mux.HandleFunc("POST /operator/v1/conversations", s.create)
 	mux.HandleFunc("GET /operator/v1/conversations", s.list)
 	mux.HandleFunc("GET /operator/v1/conversations/{id}", s.read)

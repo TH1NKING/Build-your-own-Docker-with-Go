@@ -68,6 +68,10 @@ func (s *Server) admit(w http.ResponseWriter, req *http.Request, content string)
 		if err != nil {
 			return err
 		}
+		if _, err = tx.Exec(ctx, `UPDATE control_plane.conversations SET title=left(btrim($2),42)
+             WHERE id=$1 AND title=''`, req.PathValue("id"), content); err != nil {
+			return err
+		}
 		run, err = readRun(tx.QueryRow(ctx, `INSERT INTO control_plane.agent_runs(conversation_id,input_id)
             VALUES($1,$2) RETURNING `+runColumns, req.PathValue("id"), id))
 		if err != nil {
