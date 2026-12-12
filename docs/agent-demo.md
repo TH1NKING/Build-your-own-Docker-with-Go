@@ -38,13 +38,18 @@ make agent-demo
 保留上述测试数据库和环境变量。以下命令分别验证普通测试、迁移、API、真实 Linux 进程链路和浏览器交互。
 
 ```bash
-env -u AGENT_TEST_DATABASE_URL make check
+make check
 make test-migrations test-worker-api
+go test -race ./tests -run '^(TestModelAdapter|TestOperator)' -count=1
 sudo -v && make test-worker-execution
 sudo -v && make test-agent-browser
 ```
 
 最后一条需要匹配的 Chrome 和 ChromeDriver、curl 以及普通用户环境。ChromeDriver 在外层以普通用户运行。测试用浏览器按键、发送按钮、刷新和取消按钮完成两组输入与第三次取消。成功标志为 `AGENT_CONSOLE_BROWSER_VERIFIED`。Worker 联合测试沿用 `T24_WORKER_EXECUTION_PASS`，完整清单包含 Agent Run 测试。日志位于 `.cache/worker-acceptance/` 下每次新建的目录。容量测试中的第三个 Run 明确等待前两个 Run 释放槽位，吞吐包含人为同步等待。冷启动时间仅计已安装 Profile 上首次 CreateSandbox RPC，不包含下载、构建和安装。
+
+浏览器验收还会在标签页 A 读取 Run 和消息之间，从标签页 B 提交任务。A 要能显示记录并取消任务，B 刷新后不能恢复废弃预览。等待 Worker 时会主动断开一次 SSE，核对重连游标和静默期间的状态。
+
+预算验收在同一个 Sandbox 连续执行正常退出、非零退出、超时三轮。总额固定为 1.2 秒。查看日志中的 `wall`、`CPU`、`throttled`，可区分模型等待、实际执行和限流。解释器启动和异常处理占用执行时间。建议使用原生 Linux 或硬件加速虚拟机。纯软件模拟可能提前耗尽预算，此时验收应报告失败。
 
 ## 接入常驻 Control Plane
 

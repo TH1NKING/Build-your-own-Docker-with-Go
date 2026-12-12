@@ -81,17 +81,25 @@ HTTP 读头期限 5 秒，读写期限 35 秒，最多 64 个并发请求、每�
 
 对来自 Agent Run 的任务，Control Plane 在一次事务内保存不可变结果、工具摘要、累计耗时和有序事件，再回复 `204`。取消和报告都先锁定同一 Run，再锁定 Execution。结果确认丢失后重报相同快照，不重复计时，不重复生成结果事件。若已耗尽预算，同一事务也会提交终态。
 
+报告等到 Run 锁后，才以共享锁复核凭据，再锁定 Execution。其他槽位可同时验证凭据并续租。撤销和轮换会与这次验证串行，领取及调整容量仍独占 Worker 行。首次结果在步骤和事件写完后再次核对凭据与租约期限，超时会整笔回滚。
+
 只有收到 `204` 后，Worker 才通过受限的 Supervisor socket 调用 `acknowledge_execution_result`，释放本地快照。原 Execution ID 仍不可重用。未确认结果、单独通过 Supervisor 运行的任务继续保留原有读取和销毁语义。共享结果空间已满时，只有明确在启动前返回的 `execution_result_capacity` 允许等待并在同一租约下重新申请。等待期间保持心跳和取消能力。结果不明时不重发 Python。
+
+本地确认使用独立的一段 `--report-timeout`，最多三次，每次上限为这段时间的三分之一。传输中断、超时、Sandbox 忙或结果尚未就绪时重发同一确认。永久错误和耗尽重试都会停止该 Run 的后续执行，随后销毁 Sandbox 并确认释放容量。
 
 ## 事务与失败语义
 
 `executionqueue.EnqueueTx` 与模型决策、事件共用一个事务。普通 Claim 只领取没有前序步骤的任务。后续步骤由原 Worker 用前一步的 ID、代际和 Sandbox ID 轮询 `next`，在同一事务中转移唯一的槽位。确认丢失后重试只会拿到同一个后续任务。过期租约须先确认原 Sandbox 存活并完成恢复。
+
+`next` 正常返回暂无任务时重置连续故障计时。心跳正常但 `next` 持续失败时，按独立的 `--report-timeout` 结束等待。整段连接中断仍受原恢复窗口约束。若交接回包丢失，随后收到取消或无法确认交接，Worker 在销毁 Sandbox 后先释放已知租约，再查 Outstanding，只补释放同一 Run、同一 Sandbox 的后继预留。库存不会用于启动 Python。
 
 领取事务先锁 Worker 行并验证凭据，检查未释放预留数量低于配置容量，再通过 `FOR UPDATE SKIP LOCKED` 选择 `queued` Execution，原子写入 Worker、租约代际、期限和容量占用。队列为空或没有名额时均返回 `204`，不会先领取再等待本地资源。
 
 租约默认 2 分钟，恢复窗口默认 30 秒，两者均支持可信配置 100 ms–1 h。数据库时间裁决权限；Worker 用服务端时间差和本地请求开始时刻安排单调计时的 watchdog，避免时钟偏差或网络延迟延长授权。正常心跳间隔约为租约长度的三分之一，单步最长 10 秒，Run 内最长 250 毫秒以便响应取消。失败重试使用 Worker 的 `--retry-interval`。
 
 普通心跳不能恢复过期租约。Worker 先通过只读 `InspectSandbox` 核对原 Sandbox，再用同 Worker、当前代际和同一绑定调用 Recover。没有发生所有权转移，所以恢复保留代际。失联时已有本地执行可在恢复窗口内继续；每次 Execution 的 Supervisor 执行期限仍独立生效。
+
+Heartbeat 和 Recover 先锁定匹配的 Execution，再在实际更新时读取数据库时钟并核对原期限。已经完成或交接的请求只能读取原完成回执，不能更新期限。
 
 Control Plane 的后台扫描每次最多推进 256 条过期记录，持久化 `recovering` 和 `worker_lost`，不依赖 Worker 轮询。失败重试、扫描和进程重启不延长原窗口；数据库暂不可用时保留原期限重试。已丢失 Execution 永不回到队列。
 

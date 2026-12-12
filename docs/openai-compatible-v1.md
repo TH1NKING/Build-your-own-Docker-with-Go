@@ -12,6 +12,8 @@ are refused. Errors omit provider bodies, connection details and credentials.
   `tool_calls` entry has a unique id for pairing with a subsequent `tool`
   Message's `tool_call_id`, type `function`, a name and JSON object arguments
   encoded as a string. Tool name and argument policy belong to the Agent Loop.
+  The loop rejects a reused call ID before enqueueing another Execution.
+  Each Agent Run starts a new ID scope.
 - Ordinary responses use `application/json`. Exactly one assistant choice
   completes with `finish_reason: stop` and nonblank text or `tool_calls` and
   one function call. A nil text callback requests this mode.
@@ -28,9 +30,12 @@ are refused. Errors omit provider bodies, connection details and credentials.
   SSE data objects, including nested objects, escaped keys and aliases
   differing only in case. A later value cannot replace an earlier Tool Call.
 - The caller owns request deadlines and retry counts. Transport loss including
-  premature stream EOF, timeouts, 5xx and 429 with a valid Retry-After (seconds
-  or HTTP date) signal a retry. Other statuses and protocol failures do not.
-  The adapter itself makes no retries.
+  premature stream EOF, timeouts and 5xx signal a retry. A 429 requires
+  a valid `Retry-After`. For both 429 and 5xx, the next attempt waits for
+  the longer of the local backoff and a valid provider delay (seconds or
+  HTTP date). Cancellation during this wait prevents the next request.
+  Other statuses and protocol failures are terminal. The adapter makes
+  no retries on its own.
 
 Run `go test ./tests -run '^TestModelAdapter' -count=1`. The test-only
 `tests/modelsim` HTTP handler takes a scenario function of the received request.

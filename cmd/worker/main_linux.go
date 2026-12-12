@@ -40,7 +40,7 @@ func run(arguments []string) error {
 	flags.IntVar(&config.Capacity, "capacity", 2, "maximum concurrent Sandboxes on this Worker (1-64)")
 	flags.DurationVar(&config.PollWait, "poll-wait", 20*time.Second, "HTTPS long-poll duration (at most 25s)")
 	flags.DurationVar(&config.RetryInterval, "retry-interval", 250*time.Millisecond, "delay between result-report or long-poll retries")
-	flags.DurationVar(&config.ReportTimeout, "report-timeout", 30*time.Second, "maximum time to acknowledge one immutable Execution Result")
+	flags.DurationVar(&config.ReportTimeout, "report-timeout", 30*time.Second, "separate budgets for result reporting, local acknowledgement and consecutive continuation failures")
 	flags.DurationVar(&config.CleanupTimeout, "cleanup-timeout", 10*time.Second, "independent deadline for Supervisor cleanup")
 	flags.BoolVar(&once, "once", false, "claim and process at most one Agent Run, then exit")
 	if err := flags.Parse(arguments); err != nil {

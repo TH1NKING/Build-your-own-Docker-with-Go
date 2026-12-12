@@ -15,6 +15,9 @@ Select an earlier Run's execution record to replay its events.
 All paths below use `http://127.0.0.1:8080/operator/v1`. Send JSON with
 `Content-Type: application/json`. Unknown fields and invalid bodies return 400.
 A missing Conversation returns 404. Times are RFC 3339 timestamps.
+An existing Conversation without Runs returns `[]` from its Run list.
+Cancellation requires exactly one empty JSON object. Empty input, `null`,
+extra fields or trailing values return 400 before any state change.
 
 | Method and path | Body | Success |
 | --- | --- | --- |
@@ -59,6 +62,12 @@ it. Once the recovery deadline passes, the outcome is `worker_lost`, even
 between background sweeps. An already acknowledged result and its charge
 remain in the timeline regardless of the later outcome.
 
+The final authority check uses the database clock after the potentially
+blocking Message, Step and event writes. A savepoint lets the Control Plane
+withdraw those writes while retaining the Run and reservation locks.
+Within the recovery window it holds a complete decision for the original
+Worker. After the window, even a pending cancellation yields `worker_lost`.
+
 Each model attempt has a 90 s deadline.
 A Control Plane that restarts during the request can retry after 95 s. The
 attempt is already charged. The cap is three attempts per decision, twelve
@@ -69,8 +78,12 @@ SSE data is JSON with type, run_id, state and at. Events `tool_call`,
 The `tool_call` text is Python source. The `result` text is JSON containing
 status, up to 4096 bytes per output stream, truncation flags, resource usage
 and any declared file metadata. The complete bounded result stays in
-PostgreSQL. For `delta` events render
-`text` provisionally. Reset it on `model_started` and `model_retry`.
+PostgreSQL. Render `delta` text provisionally. Reset it on disconnect,
+`model_started` and `model_retry`. A progress cursor stores only the attempt
+and byte range. The text comes from the in-flight stream or, on successful
+replay, the committed assistant Message for that attempt. If neither exists,
+`model_progress` advances the cursor without text. Clients should never
+store previews in session history. Older stored deltas are redacted on read.
 On `finished`, read Messages again and close the stream. To reconnect, send
 `Last-Event-ID` or `?after=N` with the last processed ID. The header takes
 precedence. Cursors are exclusive and may have gaps.
