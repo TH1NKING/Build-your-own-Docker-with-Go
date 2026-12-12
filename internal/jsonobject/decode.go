@@ -1,4 +1,4 @@
-// Package jsonobject reads closed JSON objects at the model and Worker boundaries.
+// Package jsonobject reads closed JSON objects at protocol boundaries.
 package jsonobject
 
 import (

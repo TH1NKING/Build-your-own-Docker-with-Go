@@ -8,55 +8,34 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"unicode/utf8"
+
+	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/jsonobject"
 )
 
 func decodeStrictJSON(payload []byte, target any, allowedFields ...string) error {
 	if !utf8.Valid(payload) {
 		return errors.New("JSON is not valid UTF-8")
 	}
-	if err := rejectDuplicateJSONFields(payload); err != nil {
-		return err
-	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(payload, &fields); err != nil {
-		return err
-	}
-	allowed := make(map[string]struct{}, len(allowedFields))
-	for _, field := range allowedFields {
-		allowed[field] = struct{}{}
-	}
-	for field := range fields {
-		if _, ok := allowed[field]; !ok {
-			return fmt.Errorf("JSON object contains unknown field %q", field)
+	// Check exact names while checking duplicates. Materializing every field
+	// in a RawMessage map here would copy the whole bounded result again.
+	fields := json.NewDecoder(bytes.NewReader(payload))
+	err := jsonobject.Decode(fields, func(name string) error {
+		if !slices.Contains(allowedFields, name) {
+			return fmt.Errorf("JSON object contains unknown field %q", name)
 		}
+		return consumeJSONValue(fields)
+	})
+	if err != nil {
+		return err
+	}
+	if _, err := fields.Token(); err != io.EOF {
+		return errors.New("JSON contains trailing data")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(payload))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
-		return err
-	}
-	if err := decoder.Decode(&struct{}{}); err != io.EOF {
-		if err == nil {
-			return errors.New("JSON contains a trailing value")
-		}
-		return fmt.Errorf("decode trailing JSON value: %w", err)
-	}
-	return nil
-}
-
-func rejectDuplicateJSONFields(payload []byte) error {
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	if err := consumeJSONValue(decoder); err != nil {
-		return err
-	}
-	if _, err := decoder.Token(); err != io.EOF {
-		if err == nil {
-			return errors.New("JSON contains a trailing value")
-		}
-		return fmt.Errorf("decode trailing JSON token: %w", err)
-	}
-	return nil
+	return decoder.Decode(target)
 }
 
 func consumeJSONValue(decoder *json.Decoder) error {
