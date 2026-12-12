@@ -2,7 +2,6 @@ package workspace_test
 
 import (
 	"bufio"
-	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -25,9 +24,10 @@ func startOperator(t *testing.T, binary, database, provider string) (string, fun
 
 func launchPlane(t *testing.T, binary, database, provider, cert, key, operatorAddr, workerAddr string, extra ...string) (string, string, func()) {
 	t.Helper()
-	ctx, stop := context.WithCancel(t.Context())
 	args := []string{"--listen=" + workerAddr, "--operator-listen=" + operatorAddr, "--tls-cert", cert, "--tls-key", key}
-	cmd := exec.CommandContext(ctx, binary, append(args, extra...)...)
+	// testing cancels t.Context before running cleanup callbacks. Keep the
+	// Control Plane alive until the Worker has finished polling and shut down.
+	cmd := exec.Command(binary, append(args, extra...)...)
 	cmd.Stderr = os.Stderr
 	cmd.Env = append(migrationEnvironment(database), "AGENT_MODEL_BASE_URL="+provider+"/v1", "AGENT_MODEL_NAME=test", "AGENT_MODEL_CREDENTIAL=")
 	pipe, err := cmd.StdoutPipe()
@@ -53,7 +53,7 @@ func launchPlane(t *testing.T, binary, database, provider, cert, key, operatorAd
 		}
 		_ = cmd.Wait()
 	}()
-	halt := func() { stop(); <-done }
+	halt := func() { _ = cmd.Process.Kill(); <-done }
 	t.Cleanup(halt)
 	select {
 	case origin := <-ready:
