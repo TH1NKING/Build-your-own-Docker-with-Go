@@ -152,7 +152,7 @@ func interceptSupervisor(t *testing.T, upstream string, send func(net.Conn, stri
 // A healthy empty response resets the failure interval. A lost handoff
 // response must resolve to the same child or release that child's slot.
 func TestWorkerExecutionContinuationOutage(t *testing.T) {
-	for _, mode := range []string{"outage", "stall", "wait-and-retry", "reconnect", "lost-transfer", "unreachable-after-transfer"} {
+	for _, mode := range []string{"outage", "stall", "wait-and-retry", "reconnect", "lost-transfer", "cancel-after-transfer", "unreachable-after-transfer"} {
 		t.Run(mode, func(t *testing.T) {
 			fixture, identity := installedSandboxExecutionFixture(t)
 			t.Cleanup(startSandboxSupervisor(t, fixture, "--subuid-start", "200000", "--subgid-start", "300000", "--subid-count", "65536", "--cgroup-root", os.Getenv("SANDBOX_CGROUP_ROOT")))
@@ -161,7 +161,8 @@ func TestWorkerExecutionContinuationOutage(t *testing.T) {
 			var polls, beats, reports atomic.Int32
 			var recoveries atomic.Int32
 			var offlineUntil atomic.Int64
-			var lost atomic.Bool
+			var lost, inventoryInterrupted atomic.Bool
+			operator := make(chan *reviewPlane, 1)
 			provider := modelsim.Handler(func(req modelsim.Request) modelsim.Reply {
 				reply := sumScenario(req)
 				if mode == "wait-and-retry" && reply.Call != nil && reply.Call.ID == "sum" {
@@ -172,6 +173,11 @@ func TestWorkerExecutionContinuationOutage(t *testing.T) {
 			p := reviewWithWorker(t, provider, func(real http.Handler) http.Handler {
 				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					switch r.URL.Path {
+					case "/worker/v1/outstanding":
+						if mode == "cancel-after-transfer" && lost.Load() && inventoryInterrupted.CompareAndSwap(false, true) {
+							http.Error(w, "inventory unavailable", 503)
+							return
+						}
 					case "/worker/v1/heartbeat":
 						if polls.Load() > 0 {
 							beats.Add(1)
@@ -224,6 +230,13 @@ func TestWorkerExecutionContinuationOutage(t *testing.T) {
 									return
 								}
 								lost.Store(true)
+								if mode == "cancel-after-transfer" {
+									plane := <-operator
+									end := <-plane.requestCancel(t, next.Lease.AgentRunID)
+									if end.State != "cancelled" {
+										t.Errorf("cancel during handoff: %+v", end)
+									}
+								}
 								time.Sleep(350 * time.Millisecond)
 								http.Error(w, "lost response", 503)
 								return
@@ -237,6 +250,7 @@ func TestWorkerExecutionContinuationOutage(t *testing.T) {
 					real.ServeHTTP(w, r)
 				})
 			})
+			operator <- p
 			c := createConversation(t, p.api)
 			run := submitMessage(t, c, "[13,5,-2]")
 			node, err := worker.New(worker.Config{API: p.worker, SupervisorSocket: fixture.socketPath, ProfileIdentity: identity, ReportTimeout: time.Second, RetryInterval: 60 * time.Millisecond})
@@ -248,7 +262,7 @@ func TestWorkerExecutionContinuationOutage(t *testing.T) {
 			if err != nil || !claimed || ctx.Err() != nil || polls.Load() < 2 || beats.Load() < 1 {
 				t.Fatal("unbounded retry or premature failure")
 			}
-			if (mode == "lost-transfer" || mode == "unreachable-after-transfer") && !lost.Load() {
+			if (mode == "lost-transfer" || mode == "unreachable-after-transfer" || mode == "cancel-after-transfer") && !lost.Load() {
 				t.Fatal("test did not interrupt a committed handoff")
 			}
 			if mode == "reconnect" && recoveries.Load() == 0 {
@@ -257,7 +271,12 @@ func TestWorkerExecutionContinuationOutage(t *testing.T) {
 			if capacity, err := p.worker.Capacity(ctx); err != nil || capacity.Occupied != 0 {
 				t.Fatalf("leaked reservation: %+v %v", capacity, err)
 			}
-			if mode == "outage" || mode == "stall" || mode == "unreachable-after-transfer" {
+			if mode == "cancel-after-transfer" {
+				end := waitForState(t, p.api, run.ID, "cancelled")
+				if end.Reason != "operator_cancelled" || reports.Load() != 1 || end.ExecutionNS == 0 || !inventoryInterrupted.Load() {
+					t.Fatalf("cancelled handoff: %+v", end)
+				}
+			} else if mode == "outage" || mode == "stall" || mode == "unreachable-after-transfer" {
 				end := waitForState(t, p.api, run.ID, "failed")
 				if end.Reason != "worker_lost" || reports.Load() != 1 || end.ExecutionNS == 0 {
 					t.Fatalf("uncertain handoff: %+v", end)

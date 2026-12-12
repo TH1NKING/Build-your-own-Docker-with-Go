@@ -183,10 +183,14 @@ func (node *Node) RunOnce(ctx context.Context) (claimed bool, returnedErr error)
 	first := true
 	for {
 		next, err := node.runStep(ctx, *lease, sandboxID, first)
+		if next != nil {
+			// Cleanup owns the new slot even if stopping the previous
+			// heartbeat also returned an error.
+			lease = next
+		}
 		if err != nil || next == nil {
 			return true, err
 		}
-		lease = next
 		first = false
 	}
 }
@@ -308,6 +312,7 @@ func (node *Node) waitNext(m *leaseMonitor, lease workerapi.Lease, sandboxID str
 	// Only consecutive failures with a reachable control plane consume
 	// this budget. A full disconnect remains bounded by the lease watchdog.
 	remaining := node.config.ReportTimeout
+	var uncertain bool
 	for {
 		started := time.Now()
 		poll, cancel := context.WithTimeout(m.ctx, remaining)
@@ -315,6 +320,11 @@ func (node *Node) waitNext(m *leaseMonitor, lease workerapi.Lease, sandboxID str
 		cancel()
 		switch {
 		case err == nil:
+			if next.Done && uncertain {
+				// A cancelled child may already own this reservation even
+				// though its grant was never received.
+				return nil, errNextUnavailable
+			}
 			if next.Done || next.Lease != nil {
 				return next.Lease, nil
 			}
@@ -324,6 +334,7 @@ func (node *Node) waitNext(m *leaseMonitor, lease workerapi.Lease, sandboxID str
 		case remaining == node.config.ReportTimeout && !m.disconnected.Load() && reportUnavailable(err):
 			m.reportUnavailable()
 		}
+		uncertain = err != nil
 		if waitErr := pause(m.ctx, node.config.RetryInterval); waitErr != nil {
 			return nil, errors.Join(errNextUnavailable, waitErr)
 		}
@@ -351,24 +362,20 @@ func (node *Node) cleanup(lease workerapi.Lease, sandboxID string, checkHandoff 
 	// Release the last known lease first. This orders cleanup against any
 	// still pending handoff. If its response was lost, the one reservation
 	// may already belong to the child in this same, now destroyed Sandbox.
-	if err := node.release(ctx, lease); err != nil || !checkHandoff {
-		return err
-	}
-	entries, err := node.config.API.Outstanding(ctx)
-	if err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		if entry.Lease.AgentRunID == lease.AgentRunID && entry.SandboxID == sandboxID {
-			return node.release(ctx, entry.Lease)
-		}
-	}
-	return nil
-}
-
-func (node *Node) release(ctx context.Context, lease workerapi.Lease) error {
+release:
 	for {
 		err := node.config.API.Release(ctx, lease)
+		if err == nil && checkHandoff {
+			var entries []workerapi.OutstandingExecution
+			entries, err = node.config.API.Outstanding(ctx)
+			for _, entry := range entries {
+				if entry.Lease.AgentRunID == lease.AgentRunID && entry.SandboxID == sandboxID {
+					lease = entry.Lease
+					checkHandoff = false
+					continue release
+				}
+			}
+		}
 		if err == nil {
 			return nil
 		}
