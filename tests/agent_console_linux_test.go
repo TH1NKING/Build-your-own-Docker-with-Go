@@ -82,8 +82,12 @@ func browserAcceptance(t *testing.T, origin, port string, startWorker func()) {
 	client := &http.Client{Timeout: 25 * time.Second}
 	command := func(method, path string, payload any) json.RawMessage {
 		t.Helper()
-		raw, _ := json.Marshal(payload)
-		req, err := http.NewRequestWithContext(t.Context(), method, base+path, bytes.NewReader(raw))
+		var body io.Reader
+		if payload != nil {
+			raw, _ := json.Marshal(payload)
+			body = bytes.NewReader(raw)
+		}
+		req, err := http.NewRequestWithContext(t.Context(), method, base+path, body)
 		if err != nil {
 			t.Fatal(err)
 		}
