@@ -21,29 +21,32 @@ type Run struct {
 	State            string     `json:"state"`
 	Reason           string     `json:"reason,omitempty"`
 	Attempts         int        `json:"attempts"`
+	ToolCalls        int        `json:"tool_calls"`
+	ExecutionID      string     `json:"execution_id,omitempty"`
 	DecisionAttempts int        `json:"-"`
 	CreatedAt        time.Time  `json:"created_at"`
 	FinishedAt       *time.Time `json:"finished_at,omitempty"`
 }
 
-const runColumns = `id,conversation_id,input_id,answer_id,state,reason,attempts,decision_attempts,created_at,finished_at`
+const runColumns = `id,conversation_id,input_id,answer_id,state,reason,attempts,tool_calls,COALESCE(execution_id,''),decision_attempts,created_at,finished_at`
 
 func readRun(row pgx.Row) (Run, error) {
 	var r Run
 	err := row.Scan(&r.ID, &r.ConversationID, &r.InputID, &r.AnswerID, &r.State, &r.Reason,
-		&r.Attempts, &r.DecisionAttempts, &r.CreatedAt, &r.FinishedAt)
+		&r.Attempts, &r.ToolCalls, &r.ExecutionID, &r.DecisionAttempts, &r.CreatedAt, &r.FinishedAt)
 	return r, err
 }
 
 type event struct {
-	Type     string    `json:"type"`
-	RunID    string    `json:"run_id"`
-	State    string    `json:"state"`
-	At       time.Time `json:"at"`
-	Attempt  int       `json:"attempt,omitempty"`
-	Reason   string    `json:"reason,omitempty"`
-	Text     string    `json:"text,omitempty"`
-	AnswerID *int64    `json:"answer_id,omitempty"`
+	ExecutionID string    `json:"execution_id,omitempty"`
+	Type        string    `json:"type"`
+	RunID       string    `json:"run_id"`
+	State       string    `json:"state"`
+	At          time.Time `json:"at"`
+	Attempt     int       `json:"attempt,omitempty"`
+	Reason      string    `json:"reason,omitempty"`
+	Text        string    `json:"text,omitempty"`
+	AnswerID    *int64    `json:"answer_id,omitempty"`
 }
 
 func (r Run) emit(ctx context.Context, tx pgx.Tx, e event) error {

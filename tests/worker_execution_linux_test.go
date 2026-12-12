@@ -133,23 +133,7 @@ func TestWorkerExecutionCommandUsesAnUnprivilegedAccountAndPrivateCA(t *testing.
 	if binary == "" {
 		t.Fatal("WORKER_CLI must name the prebuilt Worker command")
 	}
-	setpriv, err := exec.LookPath("setpriv")
-	if err != nil {
-		t.Fatal("real Worker acceptance requires setpriv:", err)
-	}
-	fixture, identity := installedSandboxExecutionFixture(t)
-	// The Supervisor remains root, but publishes its restricted socket to the
-	// dedicated Worker group. The Worker cannot traverse either runtime root.
-	if err := os.Chmod(filepath.Dir(filepath.Dir(fixture.socketPath)), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chown(filepath.Dir(fixture.socketPath), 0, 65534); err != nil {
-		t.Fatal(err)
-	}
-	fixture.launchPrefix = []string{setpriv, "--regid=65534", "--clear-groups"}
-	t.Cleanup(startSandboxSupervisor(t, fixture,
-		"--subuid-start", "200000", "--subgid-start", "300000", "--subid-count", "65536",
-		"--cgroup-root", os.Getenv("SANDBOX_CGROUP_ROOT")))
+	fixture, identity := unprivilegedWorkerFixture(t)
 	queue, credentials := workerQueueFixture(t, time.Minute)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()

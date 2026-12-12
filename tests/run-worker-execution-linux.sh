@@ -50,6 +50,7 @@ if [[ -z "${SANDBOX_TEST_BIN_DIR:-}" ]]; then
     go build -trimpath -buildvcs=false -ldflags=-buildid= -o "$sandbox_bin_dir/sandbox-init" ./cmd/sandbox-init
     go build -o "$sandbox_bin_dir/sandbox-waiting-init" ./tests/testdata/sandbox-waiting-init
     go build -o "$sandbox_bin_dir/worker" ./cmd/worker
+    go build -o "$sandbox_bin_dir/control-plane" ./cmd/control-plane
     go build -o "$sandbox_bin_dir/profile-bundle" ./cmd/profile-bundle
     go test -c -tags='sandbox_root,profilebundle_root' -o "$sandbox_bin_dir/t05-tests" ./tests
     "$sandbox_bin_dir/profile-bundle" build \
@@ -60,7 +61,7 @@ if [[ -z "${SANDBOX_TEST_BIN_DIR:-}" ]]; then
 else
   sandbox_bin_dir="$(cd -- "$SANDBOX_TEST_BIN_DIR" && pwd)"
 fi
-for binary in sandboxd sandbox-init sandbox-waiting-init worker profile-bundle t05-tests; do
+for binary in sandboxd sandbox-init sandbox-waiting-init worker control-plane profile-bundle t05-tests; do
   [[ -x "$sandbox_bin_dir/$binary" ]] || { echo "Missing executable: $sandbox_bin_dir/$binary" >&2; exit 1; }
 done
 [[ -f "$sandbox_bin_dir/python.bundle" ]] || { echo 'Missing python.bundle' >&2; exit 1; }
@@ -68,7 +69,7 @@ done
   uname -sr
   date -u +%Y-%m-%dT%H:%M:%SZ
   printf 'Worker suite: %s\nTest selector: %s\n' "$suite" "$test_selector"
-  sha256sum "$sandbox_bin_dir/sandboxd" "$sandbox_bin_dir/worker" "$sandbox_bin_dir/t05-tests" "$sandbox_bin_dir/python.bundle"
+  sha256sum "$sandbox_bin_dir/sandboxd" "$sandbox_bin_dir/worker" "$sandbox_bin_dir/control-plane" "$sandbox_bin_dir/t05-tests" "$sandbox_bin_dir/python.bundle"
 } > "$log_dir/environment.log"
 
 privilege=()
@@ -86,12 +87,12 @@ if [[ "$EUID" != 0 ]]; then privilege=(sudo -n); fi
     cd -- "$1"
     mount -t tmpfs -o size=1g,mode=1777,nosuid,nodev tmpfs /tmp
     mkdir /tmp/worker-bin
-    cp -- ./sandboxd ./sandbox-init ./sandbox-waiting-init ./worker ./profile-bundle ./t05-tests ./python.bundle /tmp/worker-bin/
+    cp -- ./sandboxd ./sandbox-init ./sandbox-waiting-init ./worker ./control-plane ./profile-bundle ./t05-tests ./python.bundle /tmp/worker-bin/
     cd /
     prepare_sandbox_test_cgroup sandbox-worker "${2:-}"
     export SANDBOXD_CLI=/tmp/worker-bin/sandboxd SANDBOX_INIT_CLI=/tmp/worker-bin/sandbox-init
     export SANDBOX_WAITING_INIT_CLI=/tmp/worker-bin/sandbox-waiting-init
-    export WORKER_CLI=/tmp/worker-bin/worker
+    export WORKER_CLI=/tmp/worker-bin/worker CONTROL_PLANE_CLI=/tmp/worker-bin/control-plane
     export PROFILE_BUNDLE_CLI=/tmp/worker-bin/profile-bundle SANDBOX_EXECUTION_BUNDLE=/tmp/worker-bin/python.bundle
     uname -sr
     /tmp/worker-bin/t05-tests -test.v -test.run="$3" -test.timeout=300s

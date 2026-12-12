@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -16,9 +17,17 @@ import (
 
 func startOperator(t *testing.T, binary, database, provider string) (string, func()) {
 	t.Helper()
-	ctx, stop := context.WithCancel(t.Context())
 	cert, key, _ := controlPlaneCertificate(t)
-	cmd := exec.CommandContext(ctx, binary, "--listen=127.0.0.1:0", "--operator-listen=127.0.0.1:0", "--tls-cert", cert, "--tls-key", key)
+	api, _, stop := launchPlane(t, binary, database, provider, cert, key, "127.0.0.1:0", "127.0.0.1:0")
+	return api, stop
+}
+
+func launchPlane(t *testing.T, binary, database, provider, cert, key, operatorAddr, workerAddr string, extra ...string) (string, string, func()) {
+	t.Helper()
+	ctx, stop := context.WithCancel(t.Context())
+	args := []string{"--listen=" + workerAddr, "--operator-listen=" + operatorAddr, "--tls-cert", cert, "--tls-key", key}
+	cmd := exec.CommandContext(ctx, binary, append(args, extra...)...)
+	cmd.Stderr = os.Stderr
 	cmd.Env = append(migrationEnvironment(database), "AGENT_MODEL_BASE_URL="+provider+"/v1", "AGENT_MODEL_NAME=test", "AGENT_MODEL_CREDENTIAL=")
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
@@ -29,10 +38,14 @@ func startOperator(t *testing.T, binary, database, provider string) (string, fun
 	}
 	done := make(chan struct{})
 	ready := make(chan string, 1)
+	var workerURL string
 	go func() {
 		defer close(done)
 		lines := bufio.NewScanner(pipe)
 		for lines.Scan() {
+			if address, ok := strings.CutPrefix(lines.Text(), "Worker API listening on "); ok {
+				workerURL = address
+			}
 			if address, ok := strings.CutPrefix(lines.Text(), "Operator API listening on "); ok {
 				ready <- address
 			}
@@ -43,13 +56,13 @@ func startOperator(t *testing.T, binary, database, provider string) (string, fun
 	t.Cleanup(halt)
 	select {
 	case origin := <-ready:
-		return origin + "/operator/v1", halt
+		return origin + "/operator/v1", workerURL, halt
 	case <-done:
 		t.Fatal("Control Plane exited at startup")
 	case <-time.After(10 * time.Second):
 		t.Fatal("Operator API did not start")
 	}
-	return "", nil
+	return "", "", nil
 }
 
 func operatorRequest(t *testing.T, method, url, body string, want int, target any) {

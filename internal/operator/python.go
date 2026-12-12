@@ -54,7 +54,7 @@ func python(call model.ToolCall, runID, id string) (executionqueue.Execution, []
 		}
 		return nil
 	})
-	if err != nil || len(attachments) > 16 || strings.TrimSpace(e.Source) == "" || !executionqueue.ValidExecution(e) {
+	if err != nil || len(attachments) > 16 || strings.TrimSpace(e.Source) == "" {
 		return e, nil, executionqueue.ErrInvalid
 	}
 	seen := make(map[string]bool)

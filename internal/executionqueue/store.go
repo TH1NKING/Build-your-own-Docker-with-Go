@@ -76,36 +76,24 @@ var reference = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
 func ValidReference(id string) bool { return reference.MatchString(id) }
 
-func ValidExecution(e Execution) bool {
+func EnqueueTx(ctx context.Context, tx pgx.Tx, e Execution) error {
 	if !reference.MatchString(e.ExecutionID) || !reference.MatchString(e.AgentRunID) || len(e.Source) == 0 || len(e.Source) > 32<<10 || strings.ContainsRune(e.Source, 0) || len(e.Stdin) > 8<<10 || len(e.OutputPaths) > 16 {
-		return false
+		return ErrInvalid
 	}
 	seen := make(map[string]bool)
 	for _, p := range e.OutputPaths {
 		if p == "" || len(p) > 1024 || p == "." || strings.HasPrefix(p, "/") || (len(p) > 1 && p[1] == ':') || path.Clean(p) != p || strings.ContainsAny(p, "\\\x00") || p == ".." || strings.HasPrefix(p, "../") || seen[p] {
-			return false
+			return ErrInvalid
 		}
 		seen[p] = true
 	}
 	// Respect the Supervisor's existing 64 KiB request envelope ceiling even
 	// when JSON escaping expands Python, stdin, or declared paths.
 	raw, err := json.Marshal(e)
-	return err == nil && len(raw) <= 60<<10
-}
-
-// Enqueue is the trusted setup/dispatch boundary for future Tool Call admission.
-// It is deliberately not exposed on the Worker HTTP listener.
-func (s *Store) Enqueue(ctx context.Context, e Execution) error {
-	if !ValidExecution(e) {
+	if err != nil || len(raw) > 60<<10 {
 		return ErrInvalid
 	}
-	raw, _ := json.Marshal(e)
-	conn, err := s.connect(ctx)
-	if err != nil {
-		return err
-	}
-	defer closeConnection(conn)
-	_, err = conn.Exec(ctx, `INSERT INTO control_plane.executions(id,agent_run_id,workload) VALUES($1,$2,$3)`, e.ExecutionID, e.AgentRunID, raw)
+	_, err = tx.Exec(ctx, `INSERT INTO control_plane.executions(id,agent_run_id,workload) VALUES($1,$2,$3)`, e.ExecutionID, e.AgentRunID, raw)
 	if err != nil {
 		var pgerr *pgconn.PgError
 		if errors.As(err, &pgerr) && pgerr.Code == "23505" {
@@ -114,6 +102,15 @@ func (s *Store) Enqueue(ctx context.Context, e Execution) error {
 		return databaseError(ctx)
 	}
 	return nil
+}
+
+func (s *Store) Enqueue(ctx context.Context, e Execution) error {
+	conn, err := s.connect(ctx)
+	if err != nil {
+		return err
+	}
+	defer closeConnection(conn)
+	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error { return EnqueueTx(ctx, tx, e) })
 }
 
 // Claim holds the authenticated Worker row until its Execution transition
