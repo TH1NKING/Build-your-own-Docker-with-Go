@@ -43,6 +43,7 @@ worker_demo_required_tests() {
       printf '%s\n' TestWorkerExecutionAgentModelAttemptCeiling
       printf '%s\n' TestWorkerExecutionAgentResultPressure TestWorkerExecutionAgentWaitsForResultSpace
       printf '%s\n' TestWorkerExecutionLocalAcknowledgement TestWorkerExecutionContinuationOutage
+      printf '%s\n' TestWorkerExecutionLongIDs
       printf '%s\n' \
         TestWorkerExecutionRunsPythonAndReportsItsBoundedResult \
         TestWorkerExecutionRetriesLostAcknowledgementWithoutRunningPythonAgain \
@@ -75,6 +76,18 @@ worker_demo_selector() {
   fi
 }
 
+worker_required_cases() {
+  case "$1" in
+    TestWorkerExecutionRecoversTheSameSandboxAfterHTTPSDisconnection)
+      printf '%s\n' during_execution pending_result pending_result_blackhole ;;
+    TestWorkerExecutionLocalAcknowledgement)
+      printf '%s\n' lost delayed silent invalid ;;
+    TestWorkerExecutionContinuationOutage)
+      printf '%s\n' outage wait-and-retry lost-transfer unreachable-after-transfer ;;
+    TestWorkerExecutionLongIDs) printf '%s\n' 56 57 64 ;;
+  esac
+}
+
 worker_require_passing_tests() {
   local log_file="$1" required_test scenario
   shift
@@ -91,16 +104,13 @@ worker_require_passing_tests() {
       printf 'Worker suite did not pass %s; rebuild test commands\n' "$required_test" >&2
       return 1
     fi
-    if [[ "$required_test" == TestWorkerExecutionRecoversTheSameSandboxAfterHTTPSDisconnection ]]; then
-      # A passing parent alone must not hide a stale binary missing the
-      # result-pending or unresponsive-HTTPS recovery scenarios.
-      for scenario in during_execution pending_result pending_result_blackhole; do
-        if ! grep -Eq "^[[:space:]]*--- PASS: $required_test/$scenario \\(" "$log_file"; then
-          printf 'Worker recovery suite did not pass %s/%s\n' "$required_test" "$scenario" >&2
-          return 1
-        fi
-      done
-    fi
+    # A passing parent alone must not hide a stale test binary.
+    while read -r scenario; do
+      if ! grep -Eq "^[[:space:]]*--- PASS: $required_test/$scenario \\(" "$log_file"; then
+        printf 'Worker suite did not pass %s/%s\n' "$required_test" "$scenario" >&2
+        return 1
+      fi
+    done < <(worker_required_cases "$required_test")
   done
   if ! grep -qx 'PASS' "$log_file"; then
     echo 'Worker suite did not finish successfully' >&2
