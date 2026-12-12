@@ -42,6 +42,7 @@ worker_demo_required_tests() {
       printf '%s\n' TestWorkerExecutionAgentCancel TestWorkerExecutionAgentRecover TestWorkerExecutionAgentWorkerLost
       printf '%s\n' TestWorkerExecutionAgentModelAttemptCeiling
       printf '%s\n' TestWorkerExecutionAgentResultPressure TestWorkerExecutionAgentWaitsForResultSpace
+      printf '%s\n' TestWorkerExecutionLocalAcknowledgement TestWorkerExecutionContinuationOutage
       printf '%s\n' \
         TestWorkerExecutionRunsPythonAndReportsItsBoundedResult \
         TestWorkerExecutionRetriesLostAcknowledgementWithoutRunningPythonAgain \

@@ -32,6 +32,11 @@ type reviewPlane struct {
 
 func reviewServer(t *testing.T, handler http.Handler) *reviewPlane {
 	t.Helper()
+	return reviewWithWorker(t, handler, nil)
+}
+
+func reviewWithWorker(t *testing.T, handler http.Handler, wrap func(http.Handler) http.Handler) *reviewPlane {
+	t.Helper()
 	ctx := t.Context()
 	creds, url := workerCredentialStore(t)
 	db, err := pgxpool.New(ctx, url)
@@ -52,7 +57,11 @@ func reviewServer(t *testing.T, handler http.Handler) *reviewPlane {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tls := httptest.NewTLSServer(workerapi.NewHandler(store))
+	workerHandler := workerapi.NewHandler(store)
+	if wrap != nil {
+		workerHandler = wrap(workerHandler)
+	}
+	tls := httptest.NewTLSServer(workerHandler)
 	t.Cleanup(tls.Close)
 	issued, err := creds.Provision(ctx, "review-worker", time.Now().Add(time.Hour))
 	if err != nil {

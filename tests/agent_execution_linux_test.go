@@ -44,6 +44,8 @@ func unprivilegedWorkerFixture(t *testing.T, args ...string) (sandboxSupervisorF
 }
 
 type agentLab struct {
+	socket       string
+	workerArgs   []string
 	identity     string
 	process      *os.Process
 	local        *sandboxsupervisor.Client
@@ -99,14 +101,15 @@ func agentWithSupervisor(t *testing.T, choose func(modelsim.Request) modelsim.Re
 	if err := os.WriteFile(ca, pem, 0644); err != nil {
 		t.Fatal(err)
 	}
-	lab := &agentLab{api: api, worker: client, stopPlane: stop, identity: identity}
+	lab := &agentLab{api: api, worker: client, stopPlane: stop, identity: identity, socket: fixture.socketPath}
 	lab.local = sandboxsupervisor.NewClient(fixture.socketPath)
 	lab.restartPlane = func() {
 		_, _, lab.stopPlane = start(strings.TrimPrefix(origin, "https://"), strings.TrimSuffix(strings.TrimPrefix(api, "http://"), "/operator/v1"))
 	}
 	lab.startWorker = func() {
 		cmd := exec.Command(os.Getenv("WORKER_CLI"), "--control-plane", origin, "--credential-file", file,
-			"--ca-file", ca, "--supervisor-socket", fixture.socketPath, "--profile-identity", identity, "--poll-wait=1s", "--retry-interval=50ms")
+			"--ca-file", ca, "--supervisor-socket", lab.socket, "--profile-identity", identity, "--poll-wait=1s", "--retry-interval=50ms")
+		cmd.Args = append(cmd.Args, lab.workerArgs...)
 		cmd.Env = []string{"PATH=/usr/bin:/bin"}
 		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65534, Gid: 65534, Groups: []uint32{}}}
 		cmd.Stderr = os.Stderr
