@@ -25,7 +25,7 @@ func TestArtifactStoreRejectsSubstitutedFiles(t *testing.T) {
 	}
 	for _, kind := range kinds {
 		t.Run(kind, func(t *testing.T) {
-			dir := t.TempDir()
+			dir := privateArtifactDirectory(t)
 			s := openArtifactDirectory(t, dir)
 			if err := s.Put(t.Context(), key, meta, strings.NewReader("abc")); err != nil {
 				t.Fatal(err)
@@ -92,7 +92,7 @@ func singleStoredFile(t *testing.T, dir string) string {
 }
 
 func TestArtifactStoreEarlierUploadCannotReplaceWinner(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateArtifactDirectory(t)
 	first := openArtifactDirectory(t, dir)
 	second := openArtifactDirectory(t, dir)
 	key := artifactstore.Key{Namespace: artifactstore.Attachment, ScopeID: "a", ID: "contended"}
@@ -113,13 +113,42 @@ func TestArtifactStoreEarlierUploadCannotReplaceWinner(t *testing.T) {
 	singleStoredFile(t, dir)
 }
 
+func TestArtifactStoreRetryDuringKeyReuse(t *testing.T) {
+	dir := privateArtifactDirectory(t)
+	first := openArtifactDirectory(t, dir)
+	second := openArtifactDirectory(t, dir)
+	key := artifactstore.Key{Namespace: artifactstore.Attachment, ScopeID: "a", ID: "reuse"}
+	abc := artifactstore.Metadata{Size: 3, SHA256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}
+	empty := artifactstore.Metadata{SHA256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
+	if err := first.Put(t.Context(), key, abc, strings.NewReader("abc")); err != nil {
+		t.Fatal(err)
+	}
+	// A retry can use the verified original without staging a second copy.
+	// Reuse the key while the retry is still waiting for EOF.
+	input := io.MultiReader(strings.NewReader("abc"), artifactInput(func([]byte) (int, error) {
+		singleStoredFile(t, dir)
+		if err := second.Delete(t.Context(), key); err != nil {
+			t.Fatal(err)
+		}
+		if err := second.Put(t.Context(), key, empty, strings.NewReader("")); err != nil {
+			t.Fatal(err)
+		}
+		return 0, io.EOF
+	}))
+	if err := first.Put(t.Context(), key, abc, input); err != nil {
+		t.Fatal(err)
+	}
+	assertArtifact(t, first, key, empty, "")
+	singleStoredFile(t, dir)
+}
+
 func TestArtifactStoreDetectsDamagedObject(t *testing.T) {
 	const data = "a complete binary payload\x00\xff"
 	meta := artifactstore.Metadata{Size: int64(len(data)), SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(data)))}
 	key := artifactstore.Key{Namespace: artifactstore.RunArtifact, ScopeID: "run-a", ID: "output"}
 	for _, fault := range []string{"same-size", "short-header", "truncated", "extended"} {
 		t.Run(fault, func(t *testing.T) {
-			dir := t.TempDir()
+			dir := privateArtifactDirectory(t)
 			s, err := artifactstore.OpenLocal(dir)
 			if err != nil {
 				t.Fatal(err)

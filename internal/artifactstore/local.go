@@ -24,7 +24,7 @@ func OpenLocal(dir string) (*Local, error) {
 	if dir == "" {
 		return nil, fs.ErrInvalid
 	}
-	dir = filepath.Clean(dir)
+	dir = trimRootSuffix(dir)
 	info, err := os.Lstat(dir)
 	if err != nil {
 		return nil, err
@@ -32,25 +32,62 @@ func OpenLocal(dir string) (*Local, error) {
 	if !info.IsDir() {
 		return nil, fs.ErrInvalid
 	}
+	// Cleaning a parent symlink followed by ".." can select a different
+	// directory. Reject ambiguity before opening or sweeping either one.
+	clean := filepath.Clean(dir)
+	if clean != dir {
+		normalized, err := os.Lstat(clean)
+		if err != nil {
+			return nil, err
+		}
+		if !os.SameFile(normalized, info) {
+			return nil, fs.ErrInvalid
+		}
+	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return nil, err
 	}
-	if err := recoverStaging(root); err != nil {
+	if err := recoverStaging(context.Background(), root, nil); err != nil {
 		root.Close()
 		return nil, err
 	}
 	return &Local{root: root}, nil
 }
 
+// Make Lstat see the last component even for "link/" and "link/.".
+// Preserve ".." and the volume root so the OS resolves the original path.
+func trimRootSuffix(dir string) string {
+	for {
+		parent, base := filepath.Split(dir)
+		if (base != "" && base != ".") || len(parent) <= len(filepath.VolumeName(dir))+1 {
+			return dir
+		}
+		dir = parent[:len(parent)-1]
+	}
+}
+
 func (s *Local) Close() error { return s.root.Close() }
 
 func (s *Local) Stat(ctx context.Context, key Key) (Metadata, error) {
-	r, meta, err := s.Open(ctx, key)
+	name, err := key.name(ctx)
 	if err != nil {
 		return Metadata{}, err
 	}
-	return meta, r.Close()
+	meta, _, err := s.statRecord(ctx, name)
+	return meta, err
+}
+
+func (s *Local) statRecord(ctx context.Context, name string) (Metadata, os.FileInfo, error) {
+	info, err := s.recordInfo(name)
+	if err != nil {
+		return Metadata{}, nil, err
+	}
+	r, meta, err := s.openRegular(ctx, name)
+	if err != nil {
+		return Metadata{}, nil, err
+	}
+	return meta, info, r.Close()
 }
 
 func (s *Local) Delete(ctx context.Context, key Key) error {
@@ -58,14 +95,19 @@ func (s *Local) Delete(ctx context.Context, key Key) error {
 	if err != nil {
 		return err
 	}
-	err = s.checkRegular(name)
+	info, err := s.recordInfo(name)
 	if err == nil {
+		if err := recoverStaging(ctx, s.root, info); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		err = s.root.Remove(name)
 	}
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
+	// A previous unlink may have succeeded while its directory sync failed.
+	// Even an absent key needs the persistence barrier on retry.
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	dir, err := s.root.Open(".")
@@ -77,15 +119,15 @@ func (s *Local) Delete(ctx context.Context, key Key) error {
 }
 
 // Never follow a local object alias or unlink a substituted directory.
-func (s *Local) checkRegular(name string) error {
+func (s *Local) recordInfo(name string) (os.FileInfo, error) {
 	info, err := s.root.Lstat(name)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !info.Mode().IsRegular() {
-		return ErrIntegrity
+		return nil, ErrIntegrity
 	}
-	return nil
+	return info, nil
 }
 
 var identifier = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
@@ -150,7 +192,29 @@ func (s *Local) Put(ctx context.Context, key Key, want Metadata, src io.Reader) 
 		return err
 	}
 	defer dir.Close()
-	if err := holdUpload(dir); err != nil {
+	// An already published object can satisfy a retry even on a full volume.
+	// Verify both streams. The existing file is our snapshot for this Put,
+	// just as an Open reader survives a concurrent Delete and key reuse.
+	got, info, err := s.statRecord(ctx, name)
+	if err == nil {
+		if err := h.verify(ctx, src, io.Discard); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if got != want {
+			return ErrConflict
+		}
+		if err := recoverStaging(ctx, s.root, info); err != nil {
+			return err
+		}
+		return syncDirectory(dir)
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err := holdUpload(ctx, dir); err != nil {
 		return err
 	}
 	tmp := ".artifact-put-" + rand.Text()
@@ -172,11 +236,15 @@ func (s *Local) Put(ctx context.Context, key Key, want Metadata, src io.Reader) 
 	if err := h.write(ctx, f, src); err != nil {
 		return err
 	}
-	return s.publish(ctx, tmp, name, key, want)
+	return s.publish(ctx, tmp, name, want)
 }
 
 func (h header) write(ctx context.Context, f *os.File, src io.Reader) (err error) {
 	defer func() { err = errors.Join(err, f.Close()) }()
+	// The creating process's umask can remove even the owner's read bit.
+	if err := f.Chmod(0600); err != nil {
+		return err
+	}
 	if err := binary.Write(f, binary.BigEndian, h); err != nil {
 		return err
 	}
@@ -186,7 +254,7 @@ func (h header) write(ctx context.Context, f *os.File, src io.Reader) (err error
 	return f.Sync()
 }
 
-func (s *Local) publish(ctx context.Context, tmp, name string, key Key, want Metadata) error {
+func (s *Local) publish(ctx context.Context, tmp, name string, want Metadata) error {
 	// Link publishes without replacing a racing writer. Another handle
 	// may delete the winner before we can compare its verified contents.
 	for {
@@ -196,7 +264,7 @@ func (s *Local) publish(ctx context.Context, tmp, name string, key Key, want Met
 		if err := s.root.Link(tmp, name); !errors.Is(err, fs.ErrExist) {
 			return err
 		}
-		got, err := s.Stat(ctx, key)
+		got, _, err := s.statRecord(ctx, name)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
@@ -215,9 +283,13 @@ func (s *Local) Open(ctx context.Context, key Key) (io.ReadCloser, Metadata, err
 	if err != nil {
 		return nil, Metadata{}, err
 	}
-	if err := s.checkRegular(name); err != nil {
+	if _, err := s.recordInfo(name); err != nil {
 		return nil, Metadata{}, err
 	}
+	return s.openRegular(ctx, name)
+}
+
+func (s *Local) openRegular(ctx context.Context, name string) (io.ReadCloser, Metadata, error) {
 	f, err := s.root.Open(name)
 	if err != nil {
 		return nil, Metadata{}, err

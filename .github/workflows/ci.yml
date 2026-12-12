@@ -58,7 +58,17 @@ jobs:
         run: make check
 
       - name: Exercise the local ArtifactStore under the race detector
-        run: go test -race ./tests -run '^TestArtifactStore' -count=3
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/artifactstore-race.log"
+          go test -race ./tests -run '^TestArtifactStore' -count=3 -v | tee "$log"
+          # Go exits successfully even when a selector matches no tests.
+          test "$(grep -c '^--- PASS: TestArtifactStoreLocal ' "$log")" -eq 3
+          test "$(grep -c '^[[:space:]]*--- PASS: TestArtifactStoreLocal/verify_before_publish ' "$log")" -eq 3
+          if grep -q '^[[:space:]]*--- SKIP: TestArtifactStore' "$log"; then
+            exit 1
+          fi
 
   profile-bundle:
     name: Profile Bundle
