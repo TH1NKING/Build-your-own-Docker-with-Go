@@ -133,6 +133,10 @@ func TestModelAdapterWireContract(t *testing.T) {
 
 func TestModelAdapterRejectsAmbiguousDecisions(t *testing.T) {
 	for _, raw := range []string{
+		`{"choices":[],"choices":[{"message":{"role":"assistant","content":"a"},"finish_reason":"stop"}]}`,
+		`{"choices":[{"message":{"role":"assistant","content":"a","con\u0074ent":"b"},"finish_reason":"stop"}]}`,
+		`{"choices":[{"message":{"role":"assistant","content":"a","CONTENT":"b"},"finish_reason":"stop"}]}`,
+		`{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"f","arguments":"{}","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`,
 		`{"choices":[{"message":{"role":"assistant","content":"incomplete"},"finish_reason":"length"}]}`,
 		`{"choices":[{"message":{"role":"assistant","content":"a"},"finish_reason":"stop"},{}]}`,
 		`{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"f","arguments":"{}"}},{"id":"b"}]},"finish_reason":"tool_calls"}]}`,
@@ -170,5 +174,30 @@ func TestModelAdapterProtectsConfiguration(t *testing.T) {
 	}
 	if _, err = c.Complete(t.Context(), nil, nil, nil); !errors.Is(err, model.ErrRejected) {
 		t.Fatal(err)
+	}
+}
+
+func TestModelAdapterRejectsAmbiguousStreamChunks(t *testing.T) {
+	const validCall = `[{"index":0,"id":"c","type":"function","function":{"name":"execute_python","arguments":"{}"}}]`
+	for _, delta := range []string{
+		`{"role":"assistant","tool_calls":[],"tool_calls":` + validCall + `}`,
+		`{"role":"assistant","tool_calls":[],"tool_\u0063alls":` + validCall + `}`,
+		`{"role":"assistant","tool_calls":[],"TOOL_CALLS":` + validCall + `}`,
+		`{"role":"assistant","tool_calls":[{"index":1,"index":0,"id":"c","type":"function","function":{"name":"f","arguments":"{}"}}]}`,
+		`{"role":"assistant","tool_calls":[{"index":0,"id":"c","type":"function","function":{"name":"g","name":"f","arguments":"{}"}}]}`,
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintf(w, `data: {"choices":[{"index":0,"delta":%s,"finish_reason":"tool_calls"}]}`+"\n\ndata: [DONE]\n\n", delta)
+		}))
+		client, err := model.New(server.URL+"/v1", "test", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		response, err := client.Complete(t.Context(), nil, nil, func(string) {})
+		server.Close()
+		if !errors.Is(err, model.ErrProtocol) || len(response.ToolCalls) != 0 {
+			t.Fatalf("ambiguous chunk returned a decision: %s, %+v, %v", delta, response, err)
+		}
 	}
 }
