@@ -169,9 +169,9 @@ func validate(m Message, finish string) (Message, error) {
 	case "tool_calls":
 		if len(m.ToolCalls) == 1 {
 			call := m.ToolCalls[0]
-			args := strings.TrimSpace(call.Function.Arguments)
+			args := call.Function.Arguments
 			if call.Type == "function" && call.ID != "" && len(call.ID) <= 256 && call.Function.Name != "" && len(call.Function.Name) <= 128 &&
-				len(args) <= 128<<10 && strings.HasPrefix(args, "{") && json.Valid([]byte(args)) {
+				len(args) <= 128<<10 && strings.HasPrefix(strings.TrimLeft(args, " \t\r\n"), "{") && json.Valid([]byte(args)) {
 				return m, nil
 			}
 		}

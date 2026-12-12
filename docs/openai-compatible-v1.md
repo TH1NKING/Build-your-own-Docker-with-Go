@@ -24,7 +24,8 @@ are refused. Errors omit provider bodies, connection details and credentials.
   `data: [DONE]` event are required. An optional usage event after finish is
   ignored. Text callbacks are provisional and partial calls are never returned.
 - Bounds are 4 MiB of response bytes, 1 MiB per stream line and 128 KiB each
-  of assistant text and function arguments. Truncated output (`length`),
+  of assistant text and function arguments, including whitespace in the
+  argument string. Truncated output (`length`),
   parallel choices or calls, malformed JSON and unsupported finishes fail.
   Reject duplicate object keys in both ordinary responses and individual
   SSE data objects, including nested objects, escaped keys and aliases

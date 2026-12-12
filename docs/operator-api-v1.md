@@ -76,7 +76,8 @@ per Run. A committed decision never needs a second request.
 SSE data is JSON with type, run_id, state and at. Events `tool_call`,
 `waiting`, `executing`, `recovering` and `result` identify the Execution.
 The `tool_call` text is Python source. The `result` text is JSON containing
-status, up to 4096 bytes per output stream, truncation flags, resource usage
+status, up to 4096 bytes per output stream ending at a UTF-8 character boundary,
+truncation flags, resource usage
 and any declared file metadata. The complete bounded result stays in
 PostgreSQL. Render `delta` text provisionally. Reset it on disconnect,
 `model_started` and `model_retry`. A progress cursor stores only the attempt

@@ -110,8 +110,12 @@ func (s *Server) advance(ctx context.Context) (Run, error) {
 	return next, err
 }
 
+func modelLimitReached(r Run) bool {
+	return r.Attempts >= 12 || r.DecisionAttempts >= 3
+}
+
 func beginAttempt(ctx context.Context, tx pgx.Tx, r Run) (Run, error) {
-	if r.Attempts >= 12 || r.DecisionAttempts >= 3 {
+	if modelLimitReached(r) {
 		return Run{}, r.Finish(ctx, tx, "failed", "model_attempt_limit")
 	}
 	// Reserve the attempt before sending. If the process dies mid-stream,
@@ -237,7 +241,7 @@ func (s *Server) decide(ctx context.Context, r Run) error {
 		if modelErr != nil {
 			var retry *model.RetryableError
 			if errors.As(modelErr, &retry) {
-				if r.Attempts >= 12 || r.DecisionAttempts >= 3 {
+				if modelLimitReached(r) {
 					return r.Finish(ctx, tx, "failed", "model_attempt_limit")
 				}
 				delay := max(time.Duration(r.DecisionAttempts)*250*time.Millisecond, retry.RetryAfter)

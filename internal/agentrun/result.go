@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"unicode/utf8"
 
 	"github.com/TH1NKING/Build-your-own-Docker-with-Go/internal/sandboxsupervisor"
 	"github.com/jackc/pgx/v5"
@@ -42,19 +43,25 @@ func (r Run) RecordResult(ctx context.Context, tx pgx.Tx, outcome sandboxsupervi
 // Retain the full immutable Execution Result in the queue. The model gets a
 // bounded text excerpt and file metadata, never the extracted file bytes.
 func toolResult(result sandboxsupervisor.ExecutePythonResult) ([]byte, error) {
-	const limit = 4096
-	if len(result.Stdout) > limit {
-		result.Stdout = result.Stdout[:limit]
-		result.StdoutTruncated = true
-	}
-	if len(result.Stderr) > limit {
-		result.Stderr = result.Stderr[:limit]
-		result.StderrTruncated = true
-	}
+	result.Stdout, result.StdoutTruncated = excerpt(result.Stdout, result.StdoutTruncated)
+	result.Stderr, result.StderrTruncated = excerpt(result.Stderr, result.StderrTruncated)
 	result.Truncated = result.StdoutTruncated || result.StderrTruncated
 	result.Outputs = slices.Clone(result.Outputs)
 	for i := range result.Outputs {
 		result.Outputs[i].Content = nil
 	}
 	return json.Marshal(result)
+}
+
+func excerpt(text string, truncated bool) (string, bool) {
+	const limit = 4096
+	if len(text) <= limit {
+		return text, truncated
+	}
+	// JSON would expand a split character into replacement runes.
+	end := limit
+	for end > 0 && !utf8.RuneStart(text[end]) {
+		end--
+	}
+	return text[:end], true
 }
